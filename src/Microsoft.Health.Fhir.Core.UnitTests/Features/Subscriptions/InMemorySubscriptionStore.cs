@@ -60,12 +60,17 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             }
         }
 
-        public Task SaveGrantAsync(string subscriptionId, string contentHash, string grant, CancellationToken cancellationToken)
+        public Task SaveGrantAsync(string subscriptionId, string contentHash, string grant, int? resourceVersion, bool retirePendingEvents, CancellationToken cancellationToken)
         {
             lock (_sync)
             {
                 SubscriptionState current = States.GetValueOrDefault(subscriptionId);
-                if ((current?.ContentHash ?? string.Empty) != contentHash)
+                if (IsSuperseded(current, resourceVersion))
+                {
+                    return Task.CompletedTask;
+                }
+
+                if (retirePendingEvents || (current?.ContentHash ?? string.Empty) != contentHash)
                 {
                     RetirePending(subscriptionId);
                 }
@@ -79,6 +84,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
                     LastEventNumber = current?.LastEventNumber ?? 0,
                     LastNotificationUtc = current?.LastNotificationUtc,
                     Error = current?.Error,
+                    GrantResourceVersion = resourceVersion ?? current?.GrantResourceVersion,
                 };
             }
 
@@ -94,6 +100,19 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             }
 
             return Task.CompletedTask;
+        }
+
+        public Task DeleteStateIfUnchangedAsync(SubscriptionState state, CancellationToken cancellationToken)
+        {
+            lock (_sync)
+            {
+                if (States.TryGetValue(state.SubscriptionId, out SubscriptionState current) && current.GrantResourceVersion != state.GrantResourceVersion)
+                {
+                    return Task.CompletedTask;
+                }
+            }
+
+            return DeleteStateAsync(state.SubscriptionId, cancellationToken);
         }
 
         public Task<long> ActivateAsync(string subscriptionId, CancellationToken cancellationToken)
@@ -115,11 +134,16 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             }
         }
 
-        public Task DeactivateAsync(string subscriptionId, bool revokeGrant, CancellationToken cancellationToken)
+        public Task DeactivateAsync(string subscriptionId, bool revokeGrant, int? resourceVersion, CancellationToken cancellationToken)
         {
             lock (_sync)
             {
-                Update(subscriptionId, s => With(s, activation: null, clearActivation: true));
+                if (IsSuperseded(States.GetValueOrDefault(subscriptionId), resourceVersion))
+                {
+                    return Task.CompletedTask;
+                }
+
+                Update(subscriptionId, s => With(s, activation: null, clearActivation: true, grantResourceVersion: resourceVersion));
                 if (revokeGrant && States.TryGetValue(subscriptionId, out SubscriptionState state))
                 {
                     States[subscriptionId] = new SubscriptionState
@@ -128,6 +152,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
                         LastEventNumber = state.LastEventNumber,
                         LastNotificationUtc = state.LastNotificationUtc,
                         Error = state.Error,
+                        GrantResourceVersion = state.GrantResourceVersion,
                     };
                     RetirePending(subscriptionId);
                 }
@@ -135,6 +160,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
 
             return Task.CompletedTask;
         }
+
+        private static bool IsSuperseded(SubscriptionState current, int? resourceVersion) =>
+            resourceVersion.HasValue && current?.GrantResourceVersion > resourceVersion;
 
         private void RetirePending(string subscriptionId)
         {
@@ -239,6 +267,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
         {
             lock (_sync)
             {
+                // AddEvent stamps events when they are queued, so EventUtc is the queue time here, as CreatedDate is in SQL.
                 List<SubscriptionEventRecord> pending = Events.Where(e => e.Status == SubscriptionEventStatus.Pending && States.ContainsKey(e.SubscriptionId)).ToList();
                 return Task.FromResult(new SubscriptionBacklog(pending.Count, pending.Count == 0 ? null : pending.Min(e => e.EventUtc)));
             }
@@ -313,7 +342,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             }
         }
 
-        private static SubscriptionState With(SubscriptionState s, long? activation = null, bool clearActivation = false, long? lastEventNumber = null, DateTimeOffset? lastNotification = null, string error = null, int? contactFailures = null, DateTimeOffset? nextContact = null, bool clearNextContact = false) => new()
+        private static SubscriptionState With(SubscriptionState s, long? activation = null, bool clearActivation = false, long? lastEventNumber = null, DateTimeOffset? lastNotification = null, string error = null, int? contactFailures = null, DateTimeOffset? nextContact = null, bool clearNextContact = false, int? grantResourceVersion = null) => new()
         {
             SubscriptionId = s.SubscriptionId,
             ContentHash = s.ContentHash,
@@ -324,6 +353,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             Error = error == null ? s.Error : error.Length == 0 ? null : error,
             ContactFailures = contactFailures ?? s.ContactFailures,
             NextContactUtc = clearNextContact ? null : nextContact ?? s.NextContactUtc,
+            GrantResourceVersion = grantResourceVersion ?? s.GrantResourceVersion,
         };
 
         private static SubscriptionEventRecord WithEvent(SubscriptionEventRecord e, SubscriptionEventStatus? status = null, int? attempts = null, DateTimeOffset? next = null) => new()

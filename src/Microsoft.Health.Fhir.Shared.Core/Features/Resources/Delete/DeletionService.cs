@@ -124,6 +124,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Persistence
             }
 
             await EnsureTopicsCanBeDeletedAsync([(key.ResourceType, key.Id)], request.DeleteOperation, cancellationToken);
+            await RemoveSubscriptionStatesAsync(request.DeleteOperation, [(key.ResourceType, key.Id)], cancellationToken);
 
             string version = null;
             using var scopedDataStore = _dataStoreFactory.GetScopedDataStore();
@@ -543,7 +544,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Persistence
         {
             var guid = Guid.NewGuid();
             _logger.LogInformation("Soft deleting {Count} resources with request {RequestId}", resourcesToDelete.Count, guid);
-            await RemoveSubscriptionStatesAsync(request.DeleteOperation, resourcesToDelete, cancellationToken);
+            await RemoveSubscriptionStatesAsync(request.DeleteOperation, resourcesToDelete.Select(r => (r.Resource.ResourceTypeName, r.Resource.ResourceId)), cancellationToken);
 
             await CreateAuditLog(
                 request.ResourceType,
@@ -640,19 +641,19 @@ namespace Microsoft.Health.Fhir.Core.Features.Persistence
             return _topicDeletionGuard.EnsureCanDeleteAsync(resources, checkPermission: !isBackground, removesCurrentVersion: deleteOperation != DeleteOperation.PurgeHistory, cancellationToken);
         }
 
-        private async Task RemoveSubscriptionStatesAsync(DeleteOperation deleteOperation, IReadOnlyCollection<SearchResultEntry> resourcesToDelete, CancellationToken cancellationToken)
+        private async Task RemoveSubscriptionStatesAsync(DeleteOperation deleteOperation, IEnumerable<(string ResourceType, string Id)> resourcesToDelete, CancellationToken cancellationToken)
         {
-            // Deleting many resources bypasses the request pipeline that removes a deleted subscription's grant and activation state (ADR-2611).
-            // The state is removed before the resource, so a failed delete leaves a subscription without a grant, which stops, rather than
-            // a grant that a subscription recreated with the same id could reuse. $purge-history keeps the current version and its state.
+            // A deleted subscription's grant and activation state are removed here, after the delete is authorized (ADR-2611). The state
+            // is removed before the resource, so a subscription recreated with the same id can only be written after the cleanup, and
+            // a failed delete leaves a subscription without a grant, which stops. $purge-history keeps the current version and its state.
             if (deleteOperation == DeleteOperation.PurgeHistory || _subscriptionStore.Availability != SubscriptionStoreAvailability.Available)
             {
                 return;
             }
 
-            foreach (SearchResultEntry item in resourcesToDelete.Where(r => string.Equals(r.Resource.ResourceTypeName, KnownResourceTypes.Subscription, StringComparison.Ordinal)))
+            foreach ((string _, string id) in resourcesToDelete.Where(r => string.Equals(r.ResourceType, KnownResourceTypes.Subscription, StringComparison.Ordinal)))
             {
-                await _subscriptionStore.DeleteStateAsync(item.Resource.ResourceId, cancellationToken);
+                await _subscriptionStore.DeleteStateAsync(id, cancellationToken);
             }
         }
 
@@ -660,7 +661,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Persistence
         {
             var guid = Guid.NewGuid();
             _logger.LogInformation("Hard deleting {Count} resources with request {RequestId}", resourcesToDelete.Count, guid);
-            await RemoveSubscriptionStatesAsync(request.DeleteOperation, resourcesToDelete, cancellationToken);
+            await RemoveSubscriptionStatesAsync(request.DeleteOperation, resourcesToDelete.Select(r => (r.Resource.ResourceTypeName, r.Resource.ResourceId)), cancellationToken);
 
             await CreateAuditLog(
                 request.ResourceType,

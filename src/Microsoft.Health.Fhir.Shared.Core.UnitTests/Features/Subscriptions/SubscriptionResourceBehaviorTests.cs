@@ -310,7 +310,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             _resources.Put(existing);
             string hash = _converter.ToSubscription(existing).ComputeContentHash();
             DateTimeOffset grantedUtc = DateTimeOffset.UtcNow.AddDays(-20);
-            await _store.SaveGrantAsync("s1", hash, new SubscriptionGrant { ContentHash = hash, Subject = "creator", CreatedUtc = grantedUtc }.Serialize(), CancellationToken.None);
+            await _store.SaveGrantAsync("s1", hash, new SubscriptionGrant { ContentHash = hash, Subject = "creator", CreatedUtc = grantedUtc }.Serialize(), resourceVersion: null, retirePendingEvents: false, CancellationToken.None);
             SignInAs("administrator");
 
             // Act
@@ -322,6 +322,34 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             Assert.NotNull(end);
             Assert.InRange(end.Value, grantedUtc.AddDays(30).AddMinutes(-1), grantedUtc.AddDays(30).AddMinutes(1));
             Assert.Equal("creator", SubscriptionGrant.Deserialize(_store.States["s1"].Grant).Subject);
+        }
+
+        [Theory]
+        [InlineData("p2", true)] // the renewal is for another patient
+        [InlineData("p1", false)] // the renewal authorizes the same
+        public async Task GivenPendingEvents_WhenTheSameIdentityRenewsTheSubscription_ThenTheyAreRetiredOnlyIfTheGrantAuthorizesDifferently(string renewedPatient, bool retired)
+        {
+            // Arrange: a patient-scoped SMART caller creates the subscription, which is activated and has an event waiting.
+            _resources.Put(Parse(SubscriptionResources.Topic(TopicUrl)));
+            SignInAs("creator");
+            _requestContext.AccessControlContext.ApplyFineGrainedAccessControl = true;
+            _requestContext.AccessControlContext.AllowedResourceActions.Add(new ScopeRestriction("Encounter", DataActions.Read | DataActions.Search, "patient"));
+            _requestContext.AccessControlContext.CompartmentResourceType = "Patient";
+            _requestContext.AccessControlContext.CompartmentId = "p1";
+            ResourceElement created = null;
+            await UpsertAsync(Parse(SubscriptionResources.Subscription(TopicUrl, Endpoint, id: "s1")), r => created = r);
+            _resources.Put(created);
+            await _store.ActivateAsync("s1", CancellationToken.None);
+            _store.AddEvent("s1", "Encounter", "e1", 1);
+
+            // Act: the same identity writes the unchanged subscription again with its current patient context.
+            _requestContext.AccessControlContext.CompartmentId = renewedPatient;
+            await UpsertAsync(Parse(SubscriptionResources.Subscription(TopicUrl, Endpoint, id: "s1")));
+
+            // Assert
+            Assert.Equal(retired ? SubscriptionEventStatus.NotAuthorized : SubscriptionEventStatus.Pending, Assert.Single(_store.Events).Status);
+            Assert.Equal(renewedPatient, SubscriptionGrant.Deserialize(_store.States["s1"].Grant).CompartmentId);
+            Assert.NotNull(_store.States["s1"].ActivationTransactionId);
         }
 
         [Theory]
@@ -340,26 +368,6 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             // Assert
             Assert.IsType(expected, ex);
             Assert.False(written);
-        }
-
-        [Fact]
-        public async Task GivenASubscription_WhenDeleted_ThenItsStateIsRemoved()
-        {
-            await _store.SaveGrantAsync("s1", "h", "{}", CancellationToken.None);
-
-            await _behavior.HandleAsync(new DeleteResourceRequest("Subscription", "s1", DeleteOperation.SoftDelete), () => Task.FromResult(new DeleteResourceResponse(new ResourceKey("Subscription", "s1"))), CancellationToken.None);
-
-            Assert.False(_store.States.ContainsKey("s1"));
-        }
-
-        [Fact]
-        public async Task GivenASubscription_WhenItsHistoryIsPurged_ThenItsStateIsKept()
-        {
-            await _store.SaveGrantAsync("s1", "h", "{}", CancellationToken.None);
-
-            await _behavior.HandleAsync(new DeleteResourceRequest("Subscription", "s1", DeleteOperation.PurgeHistory), () => Task.FromResult(new DeleteResourceResponse(new ResourceKey("Subscription", "s1"))), CancellationToken.None);
-
-            Assert.Equal("{}", _store.States["s1"].Grant);
         }
 
 #if R4 && !R4B

@@ -63,7 +63,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Subscriptions
                     .ToList();
                 _nextTransactionId += count;
 
-                await Store.EnqueueAsync(candidates, SqlServerSubscriptionStore.CursorId, _nextTransactionId, null, CancellationToken.None);
+                await Store.EnqueueAsync(candidates, SqlServerSubscriptionStore.CursorId, _nextTransactionId, null, activationMargin: 0, CancellationToken.None);
                 return Enumerable.Range(0, count).Select(i => first + i).ToList();
             }
         }

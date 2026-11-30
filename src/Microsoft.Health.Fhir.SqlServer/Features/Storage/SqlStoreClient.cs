@@ -159,15 +159,22 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Storage
         }
 
         /// <summary>
-        /// Returns every resource version written by the transactions in a range, with the transaction that wrote it, including versions
-        /// that are already history and versions whose content was removed (invisible), so the subscription event pump can evaluate
-        /// exactly what each transaction wrote.
+        /// Returns every resource version of the given types written by the transactions in a range, with the transaction that wrote it,
+        /// including versions that are already history and versions whose content was removed (invisible), so the subscription event
+        /// pump can evaluate exactly what each transaction wrote.
         /// </summary>
-        internal async Task<IReadOnlyList<(long TransactionId, ResourceWrapper Wrapper)>> GetAllResourceVersionsByTransactionIdRangeAsync(long firstTransactionId, long lastTransactionId, Func<MemoryStream, string> decompress, Func<short, string> getResourceTypeName, CancellationToken cancellationToken)
+        internal async Task<IReadOnlyList<(long TransactionId, ResourceWrapper Wrapper)>> GetAllResourceVersionsByTransactionIdRangeAsync(long firstTransactionId, long lastTransactionId, IReadOnlyCollection<short> resourceTypeIds, Func<MemoryStream, string> decompress, Func<short, string> getResourceTypeName, CancellationToken cancellationToken)
         {
+            EnsureArg.IsNotNull(resourceTypeIds, nameof(resourceTypeIds));
+            if (resourceTypeIds.Count == 0)
+            {
+                return [];
+            }
+
             await using var cmd = new SqlCommand() { CommandText = "dbo.GetResourcesByTransactionIdRange", CommandType = CommandType.StoredProcedure, CommandTimeout = 600 };
             cmd.Parameters.AddWithValue("@FirstTransactionId", firstTransactionId);
             cmd.Parameters.AddWithValue("@LastTransactionId", lastTransactionId);
+            new BigintListTableValuedParameterDefinition("@ResourceTypeIds").AddParameter(cmd.Parameters, resourceTypeIds.Distinct().Select(id => new BigintListRow(id)));
             return await cmd.ExecuteReaderAsync(_sqlRetryService, (reader) => (reader.GetInt64(10), ReadResourceWrapper(reader, true, decompress, getResourceTypeName)), _logger, cancellationToken);
         }
 

@@ -47,5 +47,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Persistence
         /// Gets when the endpoint may next be contacted for a handshake, heartbeat or recovery check. Null when there is no back-off.
         /// </summary>
         public DateTimeOffset? NextContactUtc { get; init; }
+
+        /// <summary>
+        /// Gets the subscription resource version whose write last set the grant or stopped the subscription. Writes for older
+        /// versions do not change the state.
+        /// </summary>
+        public int? GrantResourceVersion { get; init; }
     }
 }

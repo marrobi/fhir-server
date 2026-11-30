@@ -126,7 +126,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Matching
                 return string.Equals(snapshot.ResourceId, compartmentId, StringComparison.Ordinal);
             }
 
-            snapshot.CompartmentIndices ??= _compartmentIndexer.Extract(snapshot.ResourceType, GetSearchIndices(snapshot));
+            // As in SMART searches, only references to this server make a resource a member. A reference indexed with a base URI
+            // names a resource on another server, even when its type and id are the same.
+            snapshot.CompartmentIndices ??= _compartmentIndexer.Extract(
+                snapshot.ResourceType,
+                GetSearchIndices(snapshot).Where(e => e.Value is not ReferenceSearchValue reference || reference.BaseUri == null).ToList());
             IReadOnlyCollection<string> ids = compartmentType switch
             {
                 KnownCompartmentTypes.Patient => snapshot.CompartmentIndices.PatientCompartmentEntry,

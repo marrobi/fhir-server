@@ -1,9 +1,10 @@
 --DROP PROCEDURE dbo.GetResourcesByTransactionIdRange
 GO
--- Returns every resource version written by the transactions in a range, including history and invisible versions, with the
--- transaction that wrote it. The subscription event pump reads a page of transactions with one seek per resource type on
--- IX_ResourceTypeId_TransactionId, instead of one seek per resource type for each transaction.
-CREATE PROCEDURE dbo.GetResourcesByTransactionIdRange @FirstTransactionId bigint, @LastTransactionId bigint
+-- Returns every resource version of the given types written by the transactions in a range, including history and invisible
+-- versions, with the transaction that wrote it. The subscription event pump reads a page of transactions with one seek per
+-- resource type on IX_ResourceTypeId_TransactionId, instead of one seek per resource type for each transaction. It passes only
+-- the types some subscription's topic covers, so the content of other resources is never read.
+CREATE PROCEDURE dbo.GetResourcesByTransactionIdRange @FirstTransactionId bigint, @LastTransactionId bigint, @ResourceTypeIds dbo.BigintList READONLY
 AS
 set nocount on
 DECLARE @SP varchar(100) = object_name(@@procid)
@@ -15,6 +16,7 @@ DECLARE @SP varchar(100) = object_name(@@procid)
 BEGIN TRY
   DECLARE @Types TABLE (TypeId smallint PRIMARY KEY, Name varchar(100))
   INSERT INTO @Types EXECUTE dbo.GetUsedResourceTypes
+  DELETE FROM @Types WHERE TypeId NOT IN (SELECT Id FROM @ResourceTypeIds)
 
   DECLARE @Keys TABLE (TypeId smallint, SurrogateId bigint, TransactionId bigint PRIMARY KEY (TypeId, SurrogateId))
   WHILE EXISTS (SELECT * FROM @Types)

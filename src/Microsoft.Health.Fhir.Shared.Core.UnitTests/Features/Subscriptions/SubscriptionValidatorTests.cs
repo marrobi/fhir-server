@@ -5,6 +5,11 @@
 
 using System;
 using System.Collections.Generic;
+#if R4
+using Hl7.Fhir.Model;
+using Hl7.Fhir.Serialization;
+using Microsoft.Health.Fhir.Core.Extensions;
+#endif
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Features.Subscriptions;
 using Microsoft.Health.Fhir.Core.Features.Subscriptions.Models;
@@ -243,6 +248,28 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
 
             Assert.Contains(errors, e => e.Contains("both a modifier and a comparator", StringComparison.Ordinal));
         }
+
+#if R4
+        [Theory]
+        [InlineData("gt2026-01-01", null, true)]
+        [InlineData("2026-01-01", null, true)]
+        [InlineData("lt2026-01-01", null, false)] // a comparator the topic does not list
+        [InlineData("true", "missing", false)] // a modifier the topic does not list
+        public void GivenATopicWhoseModifierListHoldsAComparator_WhenASubscriptionFiltersOnIt_ThenOnlyTheListedOperatorsAreAccepted(string value, string modifier, bool accepted)
+        {
+            // Arrange: R4B canFilterBy.modifier, and the 4.3 layout of R4 Basic topics, list comparators and modifiers together.
+            string json = SubscriptionResources.Topic("http://example.org/topic/dated", "t1", [new TopicTrigger("Encounter", ["update"])], [new TopicFilter("Encounter", "date") { Modifiers = ["gt"] }]);
+            SubscriptionTopicInfo topic = new SubscriptionModelConverter().ToTopic(new FhirJsonParser().Parse<Resource>(json).ToResourceElement());
+            SubscriptionInfo subscription = With(filters: [new SubscriptionFilter { ResourceType = "Encounter", FilterParameter = "date", Modifier = modifier, Value = value }]);
+
+            // Act
+            IReadOnlyList<string> errors = _validator.ValidateSubscription(subscription, topic);
+
+            // Assert
+            Assert.Equal(["gt"], Assert.Single(topic.CanFilterBy).Comparators);
+            Assert.Equal(accepted, errors.Count == 0);
+        }
+#endif
 
         private static SubscriptionTopicInfo ValidTopic() => new()
         {

@@ -164,6 +164,70 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             Assert.False(authorizer.IsAuthorized(grant, SubscriptionTestFixture.Snapshot(other)));
         }
 
+        [Fact]
+        public void GivenACompartmentGrant_WhenTheResourceReferencesTheSameIdOnAnotherServer_ThenItIsNotInTheCompartment()
+        {
+            // Arrange
+            var grant = new SubscriptionGrant { CompartmentResourceType = "Patient", CompartmentId = "p1" };
+            Observation foreign = InMemorySearchEvaluatorTests.CreateObservation();
+            foreign.Subject = new ResourceReference("https://other.example/fhir/Patient/p1");
+
+            // Act
+            bool authorized = _fixture.CreateAuthorizer().IsAuthorized(grant, SubscriptionTestFixture.Snapshot(foreign));
+
+            // Assert
+            Assert.False(authorized);
+        }
+
+        [Fact]
+        public void GivenAScopeRestrictedToAPatientReference_WhenTheResourceReferencesTheSameIdOnAnotherServer_ThenItIsNotAuthorized()
+        {
+            // Arrange
+            var grant = new SubscriptionGrant
+            {
+                Smart = true,
+                Scopes = [new SubscriptionGrantScope { Resource = "Observation", DataActions = DataActions.Read, SearchParameters = [new KeyValuePair<string, string>("subject", "Patient/p1")] }],
+            };
+            Observation foreign = InMemorySearchEvaluatorTests.CreateObservation();
+            foreign.Subject = new ResourceReference("https://other.example/fhir/Patient/p1");
+            SubscriptionAuthorizer authorizer = _fixture.CreateAuthorizer();
+
+            // Act
+            bool local = authorizer.IsAuthorized(grant, SubscriptionTestFixture.Snapshot(InMemorySearchEvaluatorTests.CreateObservation()));
+            bool external = authorizer.IsAuthorized(grant, SubscriptionTestFixture.Snapshot(foreign));
+
+            // Assert
+            Assert.True(local);
+            Assert.False(external);
+        }
+
+        [Theory]
+        [InlineData(DataActions.Read, DataActions.Search, false)] // the role and the scope have no read action in common
+        [InlineData(DataActions.Search, DataActions.Read, false)]
+        [InlineData(DataActions.Read | DataActions.Search, DataActions.Search, true)]
+        [InlineData(DataActions.Read, DataActions.Read | DataActions.Search, true)]
+        public void GivenRolesAndSmartScopes_WhenAuthorizing_ThenOnlyTheActionsBothAllowApply(DataActions roleActions, DataActions scopeActions, bool expected)
+        {
+            // Arrange
+            var grant = new SubscriptionGrant
+            {
+                SecurityEnabled = true,
+                RoleAuthorizationEnabled = true,
+                Roles = ["subscriber"],
+                Smart = true,
+                Scopes = [new SubscriptionGrantScope { Resource = "Observation", DataActions = scopeActions }],
+            };
+            SubscriptionAuthorizer authorizer = _fixture.CreateAuthorizer(Security(new Role("subscriber", roleActions | DataActions.Smart, "/")));
+
+            // Act
+            bool canRead = authorizer.CanRead(grant, "Observation");
+            bool authorized = authorizer.IsAuthorized(grant, SubscriptionTestFixture.Snapshot(InMemorySearchEvaluatorTests.CreateObservation()));
+
+            // Assert
+            Assert.Equal(expected, canRead);
+            Assert.Equal(expected, authorized);
+        }
+
         private static SecurityConfiguration Security(params Role[] roles)
         {
             var security = new SecurityConfiguration { Enabled = true };

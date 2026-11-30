@@ -73,9 +73,10 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Subscriptions
             var changes = new List<ResourceChange>();
             if (isCovered != null)
             {
-                // One read for the page. The range can include transactions that are not in the page, such as failed ones; they are skipped.
+                // One read for the page, of the covered resource types only. The range can include transactions that are not in the page,
+                // such as failed ones; they are skipped.
                 var pageTransactions = new HashSet<long>(transactionIds);
-                var versions = (await _reader.GetTransactionVersionsAsync(transactionIds[0], transactionIds[^1], cancellationToken))
+                var versions = (await _reader.GetTransactionVersionsAsync(transactionIds[0], transactionIds[^1], isCovered, cancellationToken))
                     .Where(v => pageTransactions.Contains(v.TransactionId) && isCovered(v.Wrapper.ResourceTypeName))
                     .Select(v => (v.TransactionId, v.Wrapper, Key: (_reader.Model.GetResourceTypeId(v.Wrapper.ResourceTypeName), v.Wrapper.ResourceId, int.Parse(v.Wrapper.Version, CultureInfo.InvariantCulture))))
                     .OrderBy(v => v.TransactionId)

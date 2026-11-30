@@ -3,6 +3,7 @@ GO
 -- Durable per-subscription outbox of matched events (ADR-2611). Event numbers are assigned when events are inserted,
 -- together with the event pump cursor, and never change; retries reuse them.
 -- Status: 0 = pending, 1 = delivered, 2 = unevaluable, 3 = not authorized at delivery.
+-- EventDate is when the resource version was written; CreatedDate is when the event was queued.
 CREATE TABLE dbo.SubscriptionEvents
   (
      SubscriptionId      varchar(128)  COLLATE Latin1_General_100_CS_AS NOT NULL
@@ -19,6 +20,7 @@ CREATE TABLE dbo.SubscriptionEvents
     ,EventDate           datetime2(7)   NOT NULL
     ,StatusDate          datetime       NOT NULL CONSTRAINT DF_SubscriptionEvents_StatusDate DEFAULT getUTCdate()
     ,LastError           nvarchar(1000) NULL
+    ,CreatedDate         datetime       NOT NULL CONSTRAINT DF_SubscriptionEvents_CreatedDate DEFAULT getUTCdate()
 
      CONSTRAINT PKC_SubscriptionEvents_SubscriptionId_EventNumber PRIMARY KEY CLUSTERED (SubscriptionId, EventNumber)
   )

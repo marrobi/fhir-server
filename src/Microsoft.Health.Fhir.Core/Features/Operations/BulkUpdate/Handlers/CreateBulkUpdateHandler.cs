@@ -95,7 +95,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkUpdate.Handlers
                 throw new BadRequestException($"Bulk update is not supported for resource type {request.ResourceType}.");
             }
 
-            await CheckSubscriptionTopicAccessAsync(request, cancellationToken);
+            await _authorizationService.CheckBulkOperationAccessAsync(_subscriptionsConfiguration, _subscriptionModelConverter, request.ResourceType, request.ConditionalParameters, excludedResourceTypes: null, cancellationToken);
 
             var searchParameters = new List<Tuple<string, string>>(); // remove read only restriction
             if (request.ConditionalParameters != null && request.ConditionalParameters.Any())
@@ -172,27 +172,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkUpdate.Handlers
             }
 
             return new CreateBulkUpdateResponse(jobInfo[0].Id);
-        }
-
-        private async Task CheckSubscriptionTopicAccessAsync(CreateBulkUpdateRequest request, CancellationToken cancellationToken)
-        {
-            if (!_subscriptionsConfiguration.Enabled || !_subscriptionModelConverter.IsSupported)
-            {
-                return;
-            }
-
-            // Bulk update writes straight to the data store, so the topic permission checked on API writes (ADR-2611) is checked here
-            // whenever the job may reach topics: the topic resource type itself (every Basic on R4), any type, or included resources.
-            bool mayTouchTopics = string.IsNullOrEmpty(request.ResourceType)
-                || string.Equals(request.ResourceType, _subscriptionModelConverter.TopicResourceType, StringComparison.Ordinal)
-                || (request.ConditionalParameters?.Any(p =>
-                    p.Item1.StartsWith(SearchParameterNames.Include, StringComparison.Ordinal) ||
-                    p.Item1.StartsWith(KnownQueryParameterNames.ReverseInclude, StringComparison.Ordinal)) ?? false);
-
-            if (mayTouchTopics)
-            {
-                await _authorizationService.CheckAccess(DataActions.SubscriptionTopic, throwException: true, cancellationToken);
-            }
         }
     }
 }

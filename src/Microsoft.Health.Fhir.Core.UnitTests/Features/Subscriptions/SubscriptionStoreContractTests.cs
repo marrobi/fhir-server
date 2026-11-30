@@ -41,13 +41,13 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
         public async Task GivenAGrant_WhenTheContentHashChanges_ThenTheActivationIsCleared()
         {
             // Arrange
-            await Store.SaveGrantAsync("s1", "hash-a", "{}", CancellationToken.None);
+            await Store.SaveGrantAsync("s1", "hash-a", "{}", resourceVersion: null, retirePendingEvents: false, CancellationToken.None);
             long activation = await Store.ActivateAsync("s1", CancellationToken.None);
 
             // Act
-            await Store.SaveGrantAsync("s1", "hash-a", "{\"a\":1}", CancellationToken.None);
+            await Store.SaveGrantAsync("s1", "hash-a", "{\"a\":1}", resourceVersion: null, retirePendingEvents: false, CancellationToken.None);
             SubscriptionState sameContent = await Store.GetStateAsync("s1", CancellationToken.None);
-            await Store.SaveGrantAsync("s1", "hash-b", "{}", CancellationToken.None);
+            await Store.SaveGrantAsync("s1", "hash-b", "{}", resourceVersion: null, retirePendingEvents: false, CancellationToken.None);
             SubscriptionState newContent = await Store.GetStateAsync("s1", CancellationToken.None);
 
             // Assert
@@ -65,7 +65,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             await AddPendingEventsAsync("s1", 2);
 
             // Act: an API update changes the endpoint, so the hash changes and the subscription is activated again.
-            await Store.SaveGrantAsync("s1", "h2", "{}", CancellationToken.None);
+            await Store.SaveGrantAsync("s1", "h2", "{}", resourceVersion: null, retirePendingEvents: false, CancellationToken.None);
             await Store.ActivateAsync("s1", CancellationToken.None);
 
             // Assert
@@ -78,7 +78,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             await GrantAndActivateAsync("s1", "h1");
             await AddPendingEventsAsync("s1", 1);
 
-            await Store.SaveGrantAsync("s1", "h1", "{}", CancellationToken.None);
+            await Store.SaveGrantAsync("s1", "h1", "{}", resourceVersion: null, retirePendingEvents: false, CancellationToken.None);
 
             Assert.Single(await Store.GetPendingEventsAsync("s1", 10, CancellationToken.None));
         }
@@ -91,13 +91,92 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             await AddPendingEventsAsync("s1", 1);
 
             // Act
-            await Store.DeactivateAsync("s1", revokeGrant: true, CancellationToken.None);
+            await Store.DeactivateAsync("s1", revokeGrant: true, resourceVersion: null, CancellationToken.None);
 
             // Assert
             SubscriptionState state = await Store.GetStateAsync("s1", CancellationToken.None);
             Assert.Null(state.ActivationTransactionId);
             Assert.Null(state.Grant);
             Assert.Null(state.ContentHash);
+            Assert.Empty(await Store.GetPendingEventsAsync("s1", 10, CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task GivenPendingEvents_WhenTheSameContentIsSavedWithAGrantThatAuthorizesDifferently_ThenTheyAreRetiredAndTheActivationIsKept()
+        {
+            // Arrange
+            await GrantAndActivateAsync("s1", "h1");
+            long activation = (await Store.GetStateAsync("s1", CancellationToken.None)).ActivationTransactionId.Value;
+            await AddPendingEventsAsync("s1", 2);
+
+            // Act
+            await Store.SaveGrantAsync("s1", "h1", "{\"narrower\":1}", resourceVersion: null, retirePendingEvents: true, CancellationToken.None);
+
+            // Assert
+            Assert.Empty(await Store.GetPendingEventsAsync("s1", 10, CancellationToken.None));
+            Assert.NotNull((await Store.GetStateAsync("s1", CancellationToken.None)).ActivationTransactionId);
+        }
+
+        [Fact]
+        public async Task GivenAGrantForANewerVersion_WhenAGrantOrDeactivationForAnOlderVersionArrivesLate_ThenTheNewerStateIsKept()
+        {
+            // Arrange: two concurrent writes committed versions 2 and 3; the write of version 3 saved its state first.
+            await Store.SaveGrantAsync("s1", "h3", "{\"v\":3}", resourceVersion: 3, retirePendingEvents: false, CancellationToken.None);
+            await Store.ActivateAsync("s1", CancellationToken.None);
+
+            // Act
+            await Store.SaveGrantAsync("s1", "h2", "{\"v\":2}", resourceVersion: 2, retirePendingEvents: false, CancellationToken.None);
+            await Store.DeactivateAsync("s1", revokeGrant: true, resourceVersion: 2, CancellationToken.None);
+
+            // Assert
+            SubscriptionState state = await Store.GetStateAsync("s1", CancellationToken.None);
+            Assert.Equal("h3", state.ContentHash);
+            Assert.Equal("{\"v\":3}", state.Grant);
+            Assert.Equal(3, state.GrantResourceVersion);
+            Assert.NotNull(state.ActivationTransactionId);
+        }
+
+        [Fact]
+        public async Task GivenAGrantForAnOlderVersion_WhenANewerVersionIsStopped_ThenTheGrantIsRevoked()
+        {
+            await Store.SaveGrantAsync("s1", "h", "{}", resourceVersion: 2, retirePendingEvents: false, CancellationToken.None);
+
+            await Store.DeactivateAsync("s1", revokeGrant: true, resourceVersion: 3, CancellationToken.None);
+
+            SubscriptionState state = await Store.GetStateAsync("s1", CancellationToken.None);
+            Assert.Null(state.Grant);
+            Assert.Equal(3, state.GrantResourceVersion);
+        }
+
+        [Fact]
+        public async Task GivenTheStateOfADeletedSubscription_WhenItWasRecreatedBeforeTheCleanup_ThenTheNewGrantIsKept()
+        {
+            // Arrange: delivery read the state of the deleted subscription, then a client recreated it with the same id.
+            await Store.SaveGrantAsync("s1", "h", "{\"old\":1}", resourceVersion: 1, retirePendingEvents: false, CancellationToken.None);
+            SubscriptionState read = await Store.GetStateAsync("s1", CancellationToken.None);
+            await Store.SaveGrantAsync("s1", "h", "{\"new\":1}", resourceVersion: 3, retirePendingEvents: false, CancellationToken.None);
+
+            // Act
+            await Store.DeleteStateIfUnchangedAsync(read, CancellationToken.None);
+
+            // Assert
+            Assert.Equal("{\"new\":1}", (await Store.GetStateAsync("s1", CancellationToken.None)).Grant);
+        }
+
+        [Fact]
+        public async Task GivenTheStateOfADeletedSubscription_WhenNothingWroteItSince_ThenItAndItsEventsAreDeleted()
+        {
+            // Arrange
+            await Store.SaveGrantAsync("s1", "h", "{}", resourceVersion: 1, retirePendingEvents: false, CancellationToken.None);
+            await Store.ActivateAsync("s1", CancellationToken.None);
+            await AddPendingEventsAsync("s1", 1);
+            SubscriptionState read = await Store.GetStateAsync("s1", CancellationToken.None);
+
+            // Act
+            await Store.DeleteStateIfUnchangedAsync(read, CancellationToken.None);
+
+            // Assert
+            Assert.Null(await Store.GetStateAsync("s1", CancellationToken.None));
             Assert.Empty(await Store.GetPendingEventsAsync("s1", 10, CancellationToken.None));
         }
 
@@ -109,7 +188,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             await AddPendingEventsAsync("s1", 1);
             await GrantAndActivateAsync("s2");
             await AddPendingEventsAsync("s2", 1);
-            await Store.DeactivateAsync("s2", revokeGrant: false, CancellationToken.None);
+            await Store.DeactivateAsync("s2", revokeGrant: false, resourceVersion: null, CancellationToken.None);
 
             // Act
             IReadOnlyList<string> due = await Store.GetSubscriptionsWithDueEventsAsync(CancellationToken.None);
@@ -188,11 +267,11 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             // Act
             if (revoke)
             {
-                await Store.DeactivateAsync("s1", revokeGrant: true, CancellationToken.None);
+                await Store.DeactivateAsync("s1", revokeGrant: true, resourceVersion: null, CancellationToken.None);
             }
             else
             {
-                await Store.SaveGrantAsync("s1", "h2", "{}", CancellationToken.None);
+                await Store.SaveGrantAsync("s1", "h2", "{}", resourceVersion: null, retirePendingEvents: false, CancellationToken.None);
             }
 
             // Assert
@@ -241,7 +320,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             await Store.SetLastNotificationAsync("s1", DateTimeOffset.UtcNow, 0, CancellationToken.None);
             SubscriptionState notified = await Store.GetStateAsync("s1", CancellationToken.None);
             await Store.RecordContactFailureAsync("s1", 4, next, "HTTP 503", CancellationToken.None);
-            await Store.SaveGrantAsync("s1", "h", "{}", CancellationToken.None);
+            await Store.SaveGrantAsync("s1", "h", "{}", resourceVersion: null, retirePendingEvents: false, CancellationToken.None);
             SubscriptionState rewritten = await Store.GetStateAsync("s1", CancellationToken.None);
 
             // Assert
@@ -274,7 +353,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
 
         private async Task GrantAndActivateAsync(string subscriptionId, string contentHash = "h")
         {
-            await Store.SaveGrantAsync(subscriptionId, contentHash, "{}", CancellationToken.None);
+            await Store.SaveGrantAsync(subscriptionId, contentHash, "{}", resourceVersion: null, retirePendingEvents: false, CancellationToken.None);
             await Store.ActivateAsync(subscriptionId, CancellationToken.None);
         }
     }

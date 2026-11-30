@@ -280,7 +280,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Matching
 
         private bool EvaluateQuery(string query, ResourceSnapshot snapshot)
         {
-            IReadOnlyList<KeyValuePair<string, string>> parameters = SubscriptionQueryParser.Parse(query, out _);
+            // A base-type trigger (Resource, DomainResource) may name one type in its criteria, for example Patient?_id=p1. The
+            // criteria then only hold for that type.
+            IReadOnlyList<KeyValuePair<string, string>> parameters = SubscriptionQueryParser.Parse(query, out string resourceType);
+            if (resourceType != null && !AppliesTo(resourceType, snapshot.ResourceType))
+            {
+                return false;
+            }
+
             return _searchEvaluator.Matches(snapshot, _searchEvaluator.Parse(snapshot.ResourceType, parameters));
         }
     }

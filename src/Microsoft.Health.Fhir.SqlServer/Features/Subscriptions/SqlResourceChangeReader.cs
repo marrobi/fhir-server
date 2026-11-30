@@ -14,6 +14,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Health.Fhir.Core.Features.Operations;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Subscriptions.Matching;
+using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Storage;
 
 namespace Microsoft.Health.Fhir.SqlServer.Features.Subscriptions
@@ -49,15 +50,25 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Subscriptions
         internal ISqlServerFhirModel Model => _model;
 
         /// <summary>
-        /// Reads every version the transactions in a range wrote, including versions that are already history, with the writing transaction.
+        /// Reads every version of the covered resource types the transactions in a range wrote, including versions that are already
+        /// history, with the writing transaction. Versions of other types are not read, so their content is not transferred.
         /// </summary>
         /// <param name="firstTransactionId">The first transaction of the range.</param>
         /// <param name="lastTransactionId">The last transaction of the range.</param>
+        /// <param name="isCovered">Whether some subscription's topic covers a resource type.</param>
         /// <param name="cancellationToken">The cancellation token.</param>
         /// <returns>The versions.</returns>
-        public Task<IReadOnlyList<(long TransactionId, ResourceWrapper Wrapper)>> GetTransactionVersionsAsync(long firstTransactionId, long lastTransactionId, CancellationToken cancellationToken)
+        public Task<IReadOnlyList<(long TransactionId, ResourceWrapper Wrapper)>> GetTransactionVersionsAsync(long firstTransactionId, long lastTransactionId, Func<string, bool> isCovered, CancellationToken cancellationToken)
         {
-            return _store.GetAllResourceVersionsByTransactionIdRangeAsync(firstTransactionId, lastTransactionId, _rawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, cancellationToken);
+            EnsureArg.IsNotNull(isCovered, nameof(isCovered));
+
+            List<short> typeIds = ModelInfoProvider.GetResourceTypeNames()
+                .Where(isCovered)
+                .Select(name => _model.TryGetResourceTypeId(name, out short id) ? id : (short?)null)
+                .Where(id => id.HasValue)
+                .Select(id => id.Value)
+                .ToList();
+            return _store.GetAllResourceVersionsByTransactionIdRangeAsync(firstTransactionId, lastTransactionId, typeIds, _rawResourceConverter.ReadCompressedRawResource, _model.GetResourceTypeName, cancellationToken);
         }
 
         /// <summary>

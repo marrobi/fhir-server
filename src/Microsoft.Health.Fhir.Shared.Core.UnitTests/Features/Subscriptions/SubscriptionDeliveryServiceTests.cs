@@ -455,7 +455,7 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             ResourceElement resource = Parse(SubscriptionResources.Subscription(TopicUrl, Endpoint, id: "s1", heartbeat: 3600, end: DateTimeOffset.UtcNow.AddDays(_configuration.MaxLifetimeDays + 30)));
             _resources.Put(resource);
             SubscriptionInfo info = _converter.ToSubscription(_resources.Resources[("Subscription", "s1")]);
-            await _store.SaveGrantAsync("s1", info.ComputeContentHash(), new SubscriptionGrant { ContentHash = info.ComputeContentHash() }.Serialize(), CancellationToken.None);
+            await _store.SaveGrantAsync("s1", info.ComputeContentHash(), new SubscriptionGrant { ContentHash = info.ComputeContentHash(), CreatedUtc = Clock.UtcNow }.Serialize(), resourceVersion: null, retirePendingEvents: false, CancellationToken.None);
 
             // Act
             await RunAsync();
@@ -627,8 +627,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             _resources.Put(resource);
             SubscriptionInfo info = _converter.ToSubscription(_resources.Resources[("Subscription", id)]);
             grant ??= new SubscriptionGrant();
-            var bound = new SubscriptionGrant { ContentHash = info.ComputeContentHash(), Smart = grant.Smart, Scopes = grant.Scopes, RequestBase = "https://fhir.example/" };
-            await _store.SaveGrantAsync(id, bound.ContentHash, bound.Serialize(), CancellationToken.None);
+            var bound = new SubscriptionGrant { ContentHash = info.ComputeContentHash(), Smart = grant.Smart, Scopes = grant.Scopes, RequestBase = "https://fhir.example/", CreatedUtc = Clock.UtcNow };
+            await _store.SaveGrantAsync(id, bound.ContentHash, bound.Serialize(), resourceVersion: null, retirePendingEvents: false, CancellationToken.None);
         }
 
         private async Task ActivateAsync(string id, SubscriptionGrant grant = null)

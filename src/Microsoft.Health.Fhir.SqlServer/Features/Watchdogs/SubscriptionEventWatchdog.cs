@@ -147,7 +147,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Watchdogs
                 }
 
                 IReadOnlyList<SubscriptionEventCandidate> events = _processor.Process(page.Changes, matchable);
-                if (!await _subscriptionStore.EnqueueAsync(events, source.CursorId, page.LastPosition, activationVersion, cancellationToken))
+                if (!await _subscriptionStore.EnqueueAsync(events, source.CursorId, page.LastPosition, activationVersion, _processor.ActivationMargin, cancellationToken))
                 {
                     _logger.LogInformation("Subscription event pump is matching changes after {Position} again because a subscription was activated.", cursor);
                     continue;

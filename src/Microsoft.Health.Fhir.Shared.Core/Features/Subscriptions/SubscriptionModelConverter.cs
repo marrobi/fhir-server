@@ -114,14 +114,19 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions
                 };
             }
 
-            static TopicCanFilterBy ToCanFilterBy(Extension extension) => new()
+            static TopicCanFilterBy ToCanFilterBy(Extension extension)
             {
-                Description = ExtensionString(extension.GetExtension("description")),
-                Resource = ExtensionString(extension.GetExtension("resource")),
-                FilterParameter = ExtensionString(extension.GetExtension("filterParameter")),
-                Comparators = extension.GetExtensions("comparator").Select(ExtensionString).Where(v => v != null).ToList(),
-                Modifiers = extension.GetExtensions("modifier").Select(ExtensionString).Where(v => v != null).ToList(),
-            };
+                string description = ExtensionString(extension.GetExtension("description"));
+                string resource = ExtensionString(extension.GetExtension("resource"));
+                string filterParameter = ExtensionString(extension.GetExtension("filterParameter"));
+                List<string> comparators = extension.GetExtensions("comparator").Select(ExtensionString).Where(v => v != null).ToList();
+                List<string> modifiers = extension.GetExtensions("modifier").Select(ExtensionString).Where(v => v != null).ToList();
+
+                // The 4.3 (R4B) layout, which HAPI FHIR writes, has one modifier list whose codes include the search comparators.
+                return extension.Url.StartsWith(SubscriptionsBackport.TopicBackboneExtensionPrefix, StringComparison.Ordinal)
+                    ? TopicCanFilterBy.FromCombinedOperators(description, resource, filterParameter, [.. modifiers, .. comparators])
+                    : new TopicCanFilterBy { Description = description, Resource = resource, FilterParameter = filterParameter, Comparators = comparators, Modifiers = modifiers };
+            }
         }
 #else
         public string TopicResourceType => KnownResourceTypes.SubscriptionTopic;
@@ -165,16 +170,20 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions
                     },
                     FhirPathCriteria = t.FhirPathCriteria,
                 }).ToList(),
-                CanFilterBy = topic.CanFilterBy.Select(f => new TopicCanFilterBy
-                {
-                    Description = f.Description,
-                    Resource = f.Resource,
-                    FilterParameter = f.FilterParameter,
+                CanFilterBy = topic.CanFilterBy.Select(f =>
 #if R5
-                    Comparators = f.Comparator.Where(c => c.HasValue).Select(c => c.Value.GetLiteral()).ToList(),
+                    new TopicCanFilterBy
+                    {
+                        Description = f.Description,
+                        Resource = f.Resource,
+                        FilterParameter = f.FilterParameter,
+                        Comparators = f.Comparator.Where(c => c.HasValue).Select(c => c.Value.GetLiteral()).ToList(),
+                        Modifiers = f.Modifier.Where(m => m.HasValue).Select(m => m.Value.GetLiteral()).ToList(),
+                    }).ToList(),
+#else
+                    // R4B has one modifier list, whose codes include the search comparators.
+                    TopicCanFilterBy.FromCombinedOperators(f.Description, f.Resource, f.FilterParameter, f.Modifier.Where(m => m.HasValue).Select(m => m.Value.GetLiteral()))).ToList(),
 #endif
-                    Modifiers = f.Modifier.Where(m => m.HasValue).Select(m => m.Value.GetLiteral()).ToList(),
-                }).ToList(),
                 HasEventTriggers = topic.EventTrigger.Count > 0,
 #if R5
 #endif

@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -150,17 +151,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions
                 return await next();
             }
 
-            string resourceType = request.ResourceKey.ResourceType;
-
-            // Deleting a topic is checked by the deletion service, which every delete reaches, including conditional deletes.
+            // Deleting a topic is checked, and a deleted subscription's state removed, by the deletion service, which every delete
+            // reaches, including conditional deletes.
             DeleteResourceResponse response = await next();
 
-            // $purge-history keeps the current version, so the subscription and its state remain.
-            if (string.Equals(resourceType, KnownResourceTypes.Subscription, StringComparison.Ordinal) &&
-                request.DeleteOperation != DeleteOperation.PurgeHistory &&
-                _store.Availability == SubscriptionStoreAvailability.Available)
+            if (string.Equals(request.ResourceKey.ResourceType, KnownResourceTypes.Subscription, StringComparison.Ordinal) &&
+                request.DeleteOperation != DeleteOperation.PurgeHistory)
             {
-                await _store.DeleteStateAsync(request.ResourceKey.Id, cancellationToken);
                 _registry.Invalidate();
             }
 
@@ -215,7 +212,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions
 
             // Writes that leave the content unchanged keep the grant of the identity that last set the content, unless the same identity
             // renews it. Otherwise a routine write by a more privileged identity would widen what an existing endpoint receives.
-            SubscriptionGrant effectiveGrant = await GetRetainedGrantAsync(existing?.Id, contentHash, grant.Subject, cancellationToken) ?? grant;
+            SubscriptionGrant storedGrant = await GetStoredGrantAsync(existing?.Id, contentHash, cancellationToken);
+            SubscriptionGrant effectiveGrant = storedGrant != null && !string.Equals(storedGrant.Subject, grant.Subject, StringComparison.Ordinal) ? storedGrant : grant;
+
+            // Pending events were authorized against the stored grant. Delivery only re-checks the resource type, so a renewal that
+            // authorizes differently, for example with narrower scopes or another patient, retires them rather than send them.
+            bool retirePendingEvents = storedGrant != null && !storedGrant.AuthorizesSameAs(effectiveGrant);
 
             SubscriptionStatusCode status = DecideStatus(info, existingInfo, contentHash);
             if (status.IsLive() && (existingInfo == null || !existingInfo.Status.IsLive()))
@@ -228,15 +230,17 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions
 
             UpsertResourceResponse response = await next();
 
-            string id = response.Outcome.RawResourceElement.Id;
+            // The written version orders this write's state against concurrent writes of the same subscription.
+            RawResourceElement written = response.Outcome.RawResourceElement;
+            int? version = int.TryParse(written.VersionId, NumberStyles.None, CultureInfo.InvariantCulture, out int parsed) ? parsed : null;
             if (status.IsLive())
             {
-                await _store.SaveGrantAsync(id, contentHash, effectiveGrant.Serialize(), cancellationToken);
+                await _store.SaveGrantAsync(written.Id, contentHash, effectiveGrant.Serialize(), version, retirePendingEvents, cancellationToken);
             }
             else
             {
                 // A stopped subscription keeps no grant, so writing it back (for example with $import) cannot reactivate it.
-                await _store.DeactivateAsync(id, revokeGrant: true, cancellationToken);
+                await _store.DeactivateAsync(written.Id, revokeGrant: true, version, cancellationToken);
             }
 
             _registry.Invalidate();
@@ -264,7 +268,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions
             return SubscriptionStatusCode.Requested;
         }
 
-        private async Task<SubscriptionGrant> GetRetainedGrantAsync(string id, string contentHash, string callerSubject, CancellationToken cancellationToken)
+        private async Task<SubscriptionGrant> GetStoredGrantAsync(string id, string contentHash, CancellationToken cancellationToken)
         {
             if (string.IsNullOrEmpty(id))
             {
@@ -277,20 +281,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions
                 return null;
             }
 
-            SubscriptionGrant stored = SubscriptionGrant.Deserialize(state.Grant);
-            return string.Equals(stored.Subject, callerSubject, StringComparison.Ordinal) ? null : stored;
+            return SubscriptionGrant.Deserialize(state.Grant);
         }
 
         private DateTimeOffset? CapEnd(DateTimeOffset? end, DateTimeOffset grantCreatedUtc)
         {
-            if (_configuration.MaxLifetimeDays <= 0)
-            {
-                return null;
-            }
-
-            // The lifetime counts from when the grant was captured, so a write that keeps an older grant cannot extend it.
-            DateTimeOffset max = grantCreatedUtc.AddDays(_configuration.MaxLifetimeDays);
-            return end == null || end > max ? max : null;
+            DateTimeOffset? max = _validator.GetMaxEnd(grantCreatedUtc);
+            return max.HasValue && (end == null || end > max) ? max : null;
         }
 
         private async Task EnsureCapacityAsync(CancellationToken cancellationToken)
@@ -299,7 +296,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions
             int live = snapshot.Subscriptions.Count(s => s.Info?.Status.IsLive() == true);
             if (live >= _configuration.MaxActiveSubscriptions)
             {
-                throw new BadRequestException(string.Format(System.Globalization.CultureInfo.InvariantCulture, Core.Resources.SubscriptionLimitReached, _configuration.MaxActiveSubscriptions));
+                throw new BadRequestException(string.Format(CultureInfo.InvariantCulture, Core.Resources.SubscriptionLimitReached, _configuration.MaxActiveSubscriptions));
             }
         }
 

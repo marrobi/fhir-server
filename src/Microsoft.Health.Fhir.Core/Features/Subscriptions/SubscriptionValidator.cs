@@ -157,18 +157,30 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions
         }
 
         /// <summary>
+        /// Returns the latest <c>end</c> a subscription may have under the maximum lifetime, which counts from when its grant was
+        /// captured, so neither an API write that keeps an older grant nor a write outside the API can extend it.
+        /// </summary>
+        /// <param name="grantCreatedUtc">When the grant was captured.</param>
+        /// <returns>The latest <c>end</c>, or null when the lifetime is not limited.</returns>
+        public DateTimeOffset? GetMaxEnd(DateTimeOffset grantCreatedUtc)
+        {
+            return _configuration.MaxLifetimeDays > 0 ? grantCreatedUtc.AddDays(_configuration.MaxLifetimeDays) : null;
+        }
+
+        /// <summary>
         /// Validates that a stored subscription has an <c>end</c> within the maximum lifetime. API writes set <c>end</c>, so this
         /// catches subscriptions written another way (for example, by <c>$import</c>) that remove or extend it.
         /// </summary>
         /// <param name="subscription">The subscription.</param>
+        /// <param name="grantCreatedUtc">When the subscription's grant was captured, or null when it has none.</param>
         /// <returns>The validation errors; empty when valid.</returns>
-        public IReadOnlyList<string> ValidateLifetime(SubscriptionInfo subscription)
+        public IReadOnlyList<string> ValidateLifetime(SubscriptionInfo subscription, DateTimeOffset? grantCreatedUtc)
         {
             EnsureArg.IsNotNull(subscription, nameof(subscription));
 
             // A small allowance covers clock differences between the writing and the reading instance.
-            if (_configuration.MaxLifetimeDays > 0 &&
-                (subscription.End == null || subscription.End.Value > Clock.UtcNow.AddDays(_configuration.MaxLifetimeDays).AddHours(1)))
+            if (GetMaxEnd(grantCreatedUtc ?? Clock.UtcNow) is DateTimeOffset maxEnd &&
+                (subscription.End == null || subscription.End.Value > maxEnd.AddHours(1)))
             {
                 return [string.Format(CultureInfo.InvariantCulture, Core.Resources.SubscriptionEndBeyondMaximum, _configuration.MaxLifetimeDays)];
             }
@@ -280,7 +292,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions
                     continue;
                 }
 
-                if (!string.IsNullOrEmpty(filter.Modifier) && !allowed.Any(c => c.Modifiers.Count == 0 || c.Modifiers.Contains(filter.Modifier, StringComparer.Ordinal)))
+                if (!string.IsNullOrEmpty(filter.Modifier) && !allowed.Any(c => !c.RestrictsModifiers || c.Modifiers.Contains(filter.Modifier, StringComparer.Ordinal)))
                 {
                     errors.Add(string.Format(CultureInfo.InvariantCulture, Core.Resources.SubscriptionFilterModifierNotAllowed, filter.Modifier, filter.FilterParameter));
                     continue;
@@ -292,7 +304,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions
 
                 string notAllowed = Comparators(filter, types)
                     .FirstOrDefault(comparator => !string.Equals(comparator, "eq", StringComparison.Ordinal) &&
-                        !allowed.Any(c => c.Comparators.Count == 0 || c.Comparators.Contains(comparator, StringComparer.Ordinal)));
+                        !allowed.Any(c => !c.RestrictsComparators || c.Comparators.Contains(comparator, StringComparer.Ordinal)));
                 if (notAllowed != null)
                 {
                     errors.Add(string.Format(CultureInfo.InvariantCulture, Core.Resources.SubscriptionFilterComparatorNotAllowed, notAllowed, filter.FilterParameter));

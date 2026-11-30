@@ -58,13 +58,13 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Subscriptions
         [Fact]
         public async Task GivenAnActivatedSubscription_WhenActivatedAgain_ThenTheWatermarkIsKept()
         {
-            await Store.SaveGrantAsync("s1", "h", "{}", CancellationToken.None);
+            await Store.SaveGrantAsync("s1", "h", "{}", resourceVersion: null, retirePendingEvents: false, CancellationToken.None);
             long first = await Store.ActivateAsync("s1", CancellationToken.None);
             await CreateObservationAsync("preliminary");
             await AdvanceVisibilityAsync();
 
             long second = await Store.ActivateAsync("s1", CancellationToken.None);
-            await Store.DeactivateAsync("s1", revokeGrant: false, CancellationToken.None);
+            await Store.DeactivateAsync("s1", revokeGrant: false, resourceVersion: null, CancellationToken.None);
             long third = await Store.ActivateAsync("s1", CancellationToken.None);
 
             Assert.Equal(first, second);
@@ -83,8 +83,8 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Subscriptions
             ];
 
             // Act: the second call simulates a crash after commit and a replay of the same batch.
-            await Store.EnqueueAsync(batch, SqlServerSubscriptionStore.CursorId, 103, null, CancellationToken.None);
-            await Store.EnqueueAsync(batch, SqlServerSubscriptionStore.CursorId, 103, null, CancellationToken.None);
+            await Store.EnqueueAsync(batch, SqlServerSubscriptionStore.CursorId, 103, null, activationMargin: 0, CancellationToken.None);
+            await Store.EnqueueAsync(batch, SqlServerSubscriptionStore.CursorId, 103, null, activationMargin: 0, CancellationToken.None);
 
             // Assert
             IReadOnlyList<SubscriptionEventRecord> s1 = await Store.GetPendingEventsAsync("s1", 100, CancellationToken.None);
@@ -98,19 +98,34 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Subscriptions
         [Fact]
         public async Task GivenAnInactiveSubscription_WhenEventsAreEnqueued_ThenTheyAreDropped()
         {
-            await Store.SaveGrantAsync("s1", "h", "{}", CancellationToken.None);
+            await Store.SaveGrantAsync("s1", "h", "{}", resourceVersion: null, retirePendingEvents: false, CancellationToken.None);
 
-            await Store.EnqueueAsync([Candidate("s1", 101, 1), Candidate("unknown", 101, 2)], SqlServerSubscriptionStore.CursorId, 101, null, CancellationToken.None);
+            await Store.EnqueueAsync([Candidate("s1", 101, 1), Candidate("unknown", 101, 2)], SqlServerSubscriptionStore.CursorId, 101, null, activationMargin: 0, CancellationToken.None);
 
             Assert.Empty(await Store.GetPendingEventsAsync("s1", 10, CancellationToken.None));
             Assert.Empty(await Store.GetPendingEventsAsync("unknown", 10, CancellationToken.None));
         }
 
         [Fact]
+        public async Task GivenTheMatcherAcceptedAnEventWithinTheActivationMargin_WhenEnqueued_ThenItIsStoredAndOlderEventsAreDropped()
+        {
+            // Arrange: activated at 100; a write after activation got id 98 because the SQL clock stepped back, and the matcher's
+            // margin of 5 accepted it.
+            await ActivateAtAsync("s1");
+
+            // Act
+            await Store.EnqueueAsync([Candidate("s1", 98, 1), Candidate("s1", 94, 2)], SqlServerSubscriptionStore.CursorId, 101, null, activationMargin: 5, CancellationToken.None);
+            IReadOnlyList<SubscriptionEventRecord> pending = await Store.GetPendingEventsAsync("s1", 10, CancellationToken.None);
+
+            // Assert
+            Assert.Equal(98L, Assert.Single(pending).TransactionId);
+        }
+
+        [Fact]
         public async Task GivenACursor_WhenAnOlderPositionIsCommitted_ThenItNeverMovesBackwards()
         {
-            await Store.EnqueueAsync([], SqlServerSubscriptionStore.CursorId, 500, null, CancellationToken.None);
-            await Store.EnqueueAsync([], SqlServerSubscriptionStore.CursorId, 400, null, CancellationToken.None);
+            await Store.EnqueueAsync([], SqlServerSubscriptionStore.CursorId, 500, null, activationMargin: 0, CancellationToken.None);
+            await Store.EnqueueAsync([], SqlServerSubscriptionStore.CursorId, 400, null, activationMargin: 0, CancellationToken.None);
 
             Assert.Equal(500, await Store.GetCursorAsync(SqlServerSubscriptionStore.CursorId, CancellationToken.None));
         }
@@ -120,19 +135,71 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Subscriptions
         {
             // Arrange: the pump reads the counter, then a handshake activates s2 before the pump commits.
             await ActivateAtAsync("s1");
-            await Store.EnqueueAsync([], SqlServerSubscriptionStore.CursorId, 100, null, CancellationToken.None);
+            await Store.EnqueueAsync([], SqlServerSubscriptionStore.CursorId, 100, null, activationMargin: 0, CancellationToken.None);
             long version = await Store.GetActivationVersionAsync(CancellationToken.None);
             await ActivateAtAsync("s2");
 
             // Act
-            bool committed = await Store.EnqueueAsync([Candidate("s1", 101, 1)], SqlServerSubscriptionStore.CursorId, 101, version, CancellationToken.None);
-            bool retried = await Store.EnqueueAsync([Candidate("s1", 101, 1)], SqlServerSubscriptionStore.CursorId, 101, await Store.GetActivationVersionAsync(CancellationToken.None), CancellationToken.None);
+            bool committed = await Store.EnqueueAsync([Candidate("s1", 101, 1)], SqlServerSubscriptionStore.CursorId, 101, version, activationMargin: 0, CancellationToken.None);
+            bool retried = await Store.EnqueueAsync([Candidate("s1", 101, 1)], SqlServerSubscriptionStore.CursorId, 101, await Store.GetActivationVersionAsync(CancellationToken.None), activationMargin: 0, CancellationToken.None);
 
             // Assert
             Assert.False(committed);
             Assert.True(retried);
             Assert.Single(await Store.GetPendingEventsAsync("s1", 10, CancellationToken.None));
             Assert.Equal(101, await Store.GetCursorAsync(SqlServerSubscriptionStore.CursorId, CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task GivenWritesOfCoveredAndUncoveredTypes_WhenTheirTransactionsAreRead_ThenOnlyCoveredTypesAreLoaded()
+        {
+            // Arrange: only Observation is covered by a topic, so the Organization's content must not be read.
+            await AdvanceVisibilityAsync();
+            long start = await Sql.SqlServerFhirDataStore.StoreClient.MergeResourcesGetTransactionVisibilityAsync(CancellationToken.None);
+            string observation = await CreateObservationAsync("final");
+            await CreateAsync("Organization", Guid.NewGuid().ToString(), "uncovered");
+            await AdvanceVisibilityAsync();
+            long end = await Sql.SqlServerFhirDataStore.StoreClient.MergeResourcesGetTransactionVisibilityAsync(CancellationToken.None);
+
+            // Act
+            IReadOnlyList<(long TransactionId, ResourceWrapper Wrapper)> versions = await CreateReader().GetTransactionVersionsAsync(start + 1, end, type => type == "Observation", CancellationToken.None);
+
+            // Assert
+            Assert.Equal(observation, Assert.Single(versions).Wrapper.ResourceId);
+        }
+
+        [Fact]
+        public async Task GivenAPendingEventForAVersionWrittenLongAgo_WhenTheBacklogIsRead_ThenItsAgeCountsFromWhenItWasQueued()
+        {
+            // Arrange: $import can queue a version written years ago; the event has only waited since it was queued.
+            await ActivateAtAsync("s1");
+            DateTimeOffset before = DateTimeOffset.UtcNow.AddMinutes(-1);
+            await Store.EnqueueAsync([Candidate("s1", 101, 1, lastModified: DateTimeOffset.UtcNow.AddYears(-2))], SqlServerSubscriptionStore.CursorId, 101, null, activationMargin: 0, CancellationToken.None);
+
+            // Act
+            SubscriptionBacklog backlog = await Store.GetBacklogAsync(CancellationToken.None);
+
+            // Assert
+            Assert.Equal(1, backlog.PendingEvents);
+            Assert.InRange(backlog.OldestPendingEventUtc.Value, before, DateTimeOffset.UtcNow.AddMinutes(1));
+        }
+
+        [Fact]
+        public async Task GivenTheGrantWasRenewedWithDifferentAuthorizationAfterTheStatesWereRead_WhenEventsAreEnqueued_ThenNothingIsWritten()
+        {
+            // Arrange: the pump read the counter and the old grant, then the same identity renewed the subscription for another
+            // patient. The content and activation are unchanged.
+            await ActivateAtAsync("s1");
+            long version = await Store.GetActivationVersionAsync(CancellationToken.None);
+            await Store.SaveGrantAsync("s1", "h", "{\"CompartmentId\":\"p2\"}", resourceVersion: null, retirePendingEvents: true, CancellationToken.None);
+
+            // Act
+            bool committed = await Store.EnqueueAsync([Candidate("s1", 101, 1)], SqlServerSubscriptionStore.CursorId, 101, version, activationMargin: 0, CancellationToken.None);
+
+            // Assert
+            Assert.False(committed);
+            Assert.Empty(await Store.GetPendingEventsAsync("s1", 10, CancellationToken.None));
+            Assert.NotNull((await Store.GetStateAsync("s1", CancellationToken.None)).ActivationTransactionId);
         }
 
         [Fact]
@@ -150,7 +217,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Subscriptions
         public async Task GivenOldNonPendingEvents_WhenCleanedUp_ThenOnlyPendingAndRecentEventsRemain()
         {
             await ActivateAtAsync("s1");
-            await Store.EnqueueAsync([Candidate("s1", 101, 1), Candidate("s1", 102, 2), Candidate("s1", 103, 3)], SqlServerSubscriptionStore.CursorId, 103, null, CancellationToken.None);
+            await Store.EnqueueAsync([Candidate("s1", 101, 1), Candidate("s1", 102, 2), Candidate("s1", 103, 3)], SqlServerSubscriptionStore.CursorId, 103, null, activationMargin: 0, CancellationToken.None);
             await Store.SetEventStatusAsync("s1", [1, 2], SubscriptionEventStatus.Delivered, CancellationToken.None);
             ExecuteSql("UPDATE dbo.SubscriptionEvents SET StatusDate = dateadd(day,-30,getUTCdate()) WHERE EventNumber IN (1,3)");
 
@@ -169,7 +236,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Subscriptions
         {
             // Arrange: more events than one 4,000-row batch.
             await ActivateAtAsync("s1");
-            await Store.EnqueueAsync(Enumerable.Range(1, 4500).Select(i => Candidate("s1", 100 + i, i)).ToList(), SqlServerSubscriptionStore.CursorId, 4600, null, CancellationToken.None);
+            await Store.EnqueueAsync(Enumerable.Range(1, 4500).Select(i => Candidate("s1", 100 + i, i)).ToList(), SqlServerSubscriptionStore.CursorId, 4600, null, activationMargin: 0, CancellationToken.None);
             Assert.Equal(4500, ExecuteScalar<int>("SELECT count(*) FROM dbo.SubscriptionEvents WHERE SubscriptionId = 's1'"));
 
             // Act

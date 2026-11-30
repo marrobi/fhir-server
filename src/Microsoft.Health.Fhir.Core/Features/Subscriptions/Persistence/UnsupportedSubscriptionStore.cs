@@ -22,13 +22,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Persistence
 
         public Task<SubscriptionState> GetStateAsync(string subscriptionId, CancellationToken cancellationToken) => Task.FromResult<SubscriptionState>(null);
 
-        public Task SaveGrantAsync(string subscriptionId, string contentHash, string grant, CancellationToken cancellationToken) => throw NotSupported();
+        public Task SaveGrantAsync(string subscriptionId, string contentHash, string grant, int? resourceVersion, bool retirePendingEvents, CancellationToken cancellationToken) => throw NotSupported();
 
         public Task DeleteStateAsync(string subscriptionId, CancellationToken cancellationToken) => Task.CompletedTask;
 
+        public Task DeleteStateIfUnchangedAsync(SubscriptionState state, CancellationToken cancellationToken) => Task.CompletedTask;
+
         public Task<long> ActivateAsync(string subscriptionId, CancellationToken cancellationToken) => throw NotSupported();
 
-        public Task DeactivateAsync(string subscriptionId, bool revokeGrant, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task DeactivateAsync(string subscriptionId, bool revokeGrant, int? resourceVersion, CancellationToken cancellationToken) => Task.CompletedTask;
 
         public Task<bool> TryAcquireLeaseAsync(string subscriptionId, string worker, TimeSpan leasePeriod, CancellationToken cancellationToken) => Task.FromResult(false);
 

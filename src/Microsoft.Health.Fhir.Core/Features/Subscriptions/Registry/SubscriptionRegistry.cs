@@ -71,8 +71,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Registry
         }
 
         /// <summary>
-        /// Returns a snapshot that includes every subscription in <paramref name="states"/> that is activated, reloading if any is
-        /// missing or out of date. The event pump calls this before matching, so a newly activated subscription is never skipped.
+        /// Returns a snapshot that includes every subscription in <paramref name="states"/> that is activated, with its current grant,
+        /// reloading if any is missing or out of date. The event pump calls this before matching, so a newly activated subscription is
+        /// never skipped and events are never authorized with a grant that has been replaced.
         /// </summary>
         /// <param name="states">The current subscription states.</param>
         /// <param name="cancellationToken">The cancellation token.</param>
@@ -85,7 +86,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Registry
                 s.ActivationTransactionId != null &&
                 (!snapshot.ById.TryGetValue(s.SubscriptionId, out RegisteredSubscription registered) ||
                  registered.State?.ActivationTransactionId != s.ActivationTransactionId ||
-                 !string.Equals(registered.State?.ContentHash, s.ContentHash, StringComparison.Ordinal)));
+                 !string.Equals(registered.State?.ContentHash, s.ContentHash, StringComparison.Ordinal) ||
+                 !string.Equals(registered.State?.Grant, s.Grant, StringComparison.Ordinal)));
 
             SubscriptionRegistrySnapshot current = _current;
             return Includes(current) ? current : await RefreshAsync(Includes, cancellationToken);
@@ -223,7 +225,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Registry
             }
 
             SubscriptionTopicInfo topic = ResolveTopic(topics, info.TopicCanonical);
-            IReadOnlyList<string> errors = [.. _validator.ValidateSubscription(info, topic), .. _validator.ValidateLifetime(info)];
 
             SubscriptionGrant grant = null;
             if (state?.Grant != null && string.Equals(state.ContentHash, info.ComputeContentHash(), StringComparison.Ordinal))
@@ -237,6 +238,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Registry
                     _logger.LogWarning(ex, "The grant of subscription {SubscriptionId} could not be read.", info.Id);
                 }
             }
+
+            IReadOnlyList<string> errors = [.. _validator.ValidateSubscription(info, topic), .. _validator.ValidateLifetime(info, grant?.CreatedUtc)];
 
             return new RegisteredSubscription { Id = info.Id, Info = info, Topic = topic, State = state, Grant = grant, Errors = errors, LastUpdated = resource.LastUpdated };
         }

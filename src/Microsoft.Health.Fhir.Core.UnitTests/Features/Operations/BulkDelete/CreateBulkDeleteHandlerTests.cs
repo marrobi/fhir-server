@@ -22,6 +22,7 @@ using Microsoft.Health.Fhir.Core.Features.Operations.BulkDelete.Messages;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Security;
+using Microsoft.Health.Fhir.Core.Features.Subscriptions;
 using Microsoft.Health.Fhir.Core.Messages.Delete;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.Tests.Common;
@@ -43,6 +44,8 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkDelete
         private ISearchService _searchService;
         private CreateBulkDeleteHandler _handler;
         private string _testUrl = "https://test.com/";
+        private readonly ISubscriptionModelConverter _subscriptionModelConverter = Substitute.For<ISubscriptionModelConverter>();
+        private readonly SubscriptionsConfiguration _subscriptionsConfiguration = new();
 
         public CreateBulkDeleteHandlerTests()
         {
@@ -65,7 +68,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkDelete
                 _contextAccessor,
                 _searchService,
                 Substitute.For<ILogger<CreateBulkDeleteHandler>>(),
-                Options.Create(new CoreFeatureConfiguration { EnableSmartBulkDeleteRestriction = true }));
+                Options.Create(new CoreFeatureConfiguration { EnableSmartBulkDeleteRestriction = true }),
+                _subscriptionModelConverter,
+                Options.Create(_subscriptionsConfiguration));
         }
 
         [Fact]
@@ -349,7 +354,9 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkDelete
                 _contextAccessor,
                 _searchService,
                 Substitute.For<ILogger<CreateBulkDeleteHandler>>(),
-                Options.Create(new CoreFeatureConfiguration { EnableSmartBulkDeleteRestriction = false }));
+                Options.Create(new CoreFeatureConfiguration { EnableSmartBulkDeleteRestriction = false }),
+                _subscriptionModelConverter,
+                Options.Create(_subscriptionsConfiguration));
 
             var request = new CreateBulkDeleteRequest(DeleteOperation.HardDelete, KnownResourceTypes.Patient, new List<Tuple<string, string>>(), false, null, false);
 
@@ -368,6 +375,56 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Operations.BulkDelete
 
             var request = new CreateBulkDeleteRequest(DeleteOperation.HardDelete, null, new List<Tuple<string, string>>(), false, null, false);
             await Assert.ThrowsAsync<JobNotExistException>(async () => await _handler.HandleAsync(request, CancellationToken.None));
+        }
+
+        [Theory]
+        [InlineData(KnownResourceTypes.Basic, null, null, null, true)] // the topic resource type: every Basic on R4
+        [InlineData(null, null, null, null, true)] // every resource type
+        [InlineData(null, null, null, KnownResourceTypes.Basic, false)] // every type except the topic type
+        [InlineData(KnownResourceTypes.Patient, "_revinclude", "Basic:subject", null, true)]
+        [InlineData(KnownResourceTypes.Patient, "name", "x", null, false)]
+        public async Task GivenSubscriptionsEnabled_WhenABulkDeleteMayReachTopics_ThenTheSubscriptionTopicPermissionIsRequired(string resourceType, string parameter, string value, string excludedType, bool mayReachTopics)
+        {
+            // Arrange: the caller may delete, but lacks the subscriptionTopic permission.
+            _subscriptionsConfiguration.Enabled = true;
+            _subscriptionModelConverter.IsSupported.Returns(true);
+            _subscriptionModelConverter.TopicResourceType.Returns(KnownResourceTypes.Basic);
+            _authorizationService.CheckAccess(Arg.Any<DataActions>(), Arg.Any<CancellationToken>()).Returns(DataActions.Delete | DataActions.Read);
+            _contextAccessor.RequestContext.BundleIssues.Clear();
+            _queueClient.EnqueueAsync((byte)QueueType.BulkDelete, Arg.Any<string[]>(), Arg.Any<long?>(), false, Arg.Any<CancellationToken>()).Returns(new List<JobInfo> { new() { Id = 1 } });
+            var searchParams = parameter == null ? new List<Tuple<string, string>>() : new List<Tuple<string, string>> { Tuple.Create(parameter, value) };
+            var request = new CreateBulkDeleteRequest(DeleteOperation.SoftDelete, resourceType, searchParams, false, excludedType == null ? null : [excludedType], false);
+
+            // Act
+            Exception ex = await Record.ExceptionAsync(() => _handler.HandleAsync(request, CancellationToken.None));
+
+            // Assert
+            if (mayReachTopics)
+            {
+                Assert.IsType<UnauthorizedFhirActionException>(ex);
+                await _queueClient.DidNotReceiveWithAnyArgs().EnqueueAsync(default, default, default, default, default);
+            }
+            else
+            {
+                Assert.Null(ex);
+            }
+        }
+
+        [Fact]
+        public async Task GivenTheSubscriptionTopicPermission_WhenABulkDeleteReachesTheTopicResourceType_ThenTheJobIsCreated()
+        {
+            _subscriptionsConfiguration.Enabled = true;
+            _subscriptionModelConverter.IsSupported.Returns(true);
+            _subscriptionModelConverter.TopicResourceType.Returns(KnownResourceTypes.Basic);
+            _authorizationService.CheckAccess(Arg.Any<DataActions>(), Arg.Any<CancellationToken>()).Returns(DataActions.Delete | DataActions.Read | DataActions.SubscriptionTopic);
+            _contextAccessor.RequestContext.BundleIssues.Clear();
+            _queueClient.EnqueueAsync((byte)QueueType.BulkDelete, Arg.Any<string[]>(), Arg.Any<long?>(), false, Arg.Any<CancellationToken>()).Returns(new List<JobInfo> { new() { Id = 1 } });
+
+            CreateBulkDeleteResponse response = await _handler.HandleAsync(
+                new CreateBulkDeleteRequest(DeleteOperation.SoftDelete, KnownResourceTypes.Basic, new List<Tuple<string, string>>(), false, null, false),
+                CancellationToken.None);
+
+            Assert.Equal(1, response.Id);
         }
     }
 }

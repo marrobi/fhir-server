@@ -17,6 +17,7 @@ BEGIN TRY
         ,ErrorText
         ,ContactFailures
         ,NextContactDate
+        ,GrantResourceVersion
     FROM dbo.SubscriptionStates
     WHERE @SubscriptionId IS NULL OR SubscriptionId = @SubscriptionId
 

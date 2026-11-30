@@ -24,6 +24,7 @@ using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Security;
 using Microsoft.Health.Fhir.Core.Features.Security.Authorization;
+using Microsoft.Health.Fhir.Core.Features.Subscriptions;
 using Microsoft.Health.Fhir.Core.Messages.Delete;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.JobManagement;
@@ -38,6 +39,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkDelete.Handlers
         private readonly ISearchService _searchService;
         private readonly ILogger<CreateBulkDeleteHandler> _logger;
         private readonly CoreFeatureConfiguration _coreFeatures;
+        private readonly ISubscriptionModelConverter _subscriptionModelConverter;
+        private readonly SubscriptionsConfiguration _subscriptionsConfiguration;
 
         public CreateBulkDeleteHandler(
             IAuthorizationService<DataActions> authorizationService,
@@ -45,7 +48,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkDelete.Handlers
             RequestContextAccessor<IFhirRequestContext> contextAccessor,
             ISearchService searchService,
             ILogger<CreateBulkDeleteHandler> logger,
-            IOptions<CoreFeatureConfiguration> coreFeatures)
+            IOptions<CoreFeatureConfiguration> coreFeatures,
+            ISubscriptionModelConverter subscriptionModelConverter,
+            IOptions<SubscriptionsConfiguration> subscriptionsConfiguration)
         {
             _authorizationService = EnsureArg.IsNotNull(authorizationService, nameof(authorizationService));
             _queueClient = EnsureArg.IsNotNull(queueClient, nameof(queueClient));
@@ -53,6 +58,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkDelete.Handlers
             _searchService = EnsureArg.IsNotNull(searchService, nameof(searchService));
             _logger = EnsureArg.IsNotNull(logger, nameof(logger));
             _coreFeatures = EnsureArg.IsNotNull(coreFeatures?.Value, nameof(coreFeatures));
+            _subscriptionModelConverter = EnsureArg.IsNotNull(subscriptionModelConverter, nameof(subscriptionModelConverter));
+            _subscriptionsConfiguration = EnsureArg.IsNotNull(subscriptionsConfiguration?.Value, nameof(subscriptionsConfiguration));
         }
 
         public async Task<CreateBulkDeleteResponse> HandleAsync(CreateBulkDeleteRequest request, CancellationToken cancellationToken)
@@ -67,6 +74,9 @@ namespace Microsoft.Health.Fhir.Core.Features.Operations.BulkDelete.Handlers
             {
                 throw new UnauthorizedFhirActionException();
             }
+
+            // The job runs in the background, where the deletion service no longer knows the caller (ADR-2611).
+            await _authorizationService.CheckBulkOperationAccessAsync(_subscriptionsConfiguration, _subscriptionModelConverter, request.ResourceType, request.ConditionalParameters, request.ExcludedResourceTypes, cancellationToken);
 
             var searchParameters = new List<Tuple<string, string>>(request.ConditionalParameters);
 

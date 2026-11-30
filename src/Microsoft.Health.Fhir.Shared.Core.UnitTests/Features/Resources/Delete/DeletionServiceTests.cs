@@ -534,6 +534,34 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Resources.Delete
         }
 
         [Theory]
+        [InlineData(DeleteOperation.HardDelete, true)]
+        [InlineData(DeleteOperation.PurgeHistory, false)]
+        public async Task GivenASubscription_WhenDeletedById_ThenItsStateIsRemovedBeforeTheResource(DeleteOperation deleteOperation, bool expectRemoved)
+        {
+            // Arrange
+            var dataStore = CreateFhirDataStore();
+            _dataStoreFactory.GetScopedDataStore().Returns(new DeletionServiceScopedDataStore(dataStore));
+            _subscriptionStore.Availability.Returns(SubscriptionStoreAvailability.Available);
+
+            // Act
+            await _service.DeleteAsync(new DeleteResourceRequest(KnownResourceTypes.Subscription, "s1", deleteOperation), CancellationToken.None);
+
+            // Assert: a subscription recreated with the same id can only be written after the cleanup, so the cleanup cannot remove its grant.
+            if (expectRemoved)
+            {
+                Received.InOrder(() =>
+                {
+                    _subscriptionStore.DeleteStateAsync("s1", Arg.Any<CancellationToken>());
+                    dataStore.HardDeleteAsync(Arg.Any<ResourceKey>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+                });
+            }
+            else
+            {
+                await _subscriptionStore.DidNotReceiveWithAnyArgs().DeleteStateAsync(default, default);
+            }
+        }
+
+        [Theory]
         [InlineData("CodeSystem", false, true)]
         [InlineData("CodeSystem", true, true)]
         [InlineData("ValueSet", false, true)]

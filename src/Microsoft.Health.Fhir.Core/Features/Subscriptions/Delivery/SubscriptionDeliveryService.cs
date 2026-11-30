@@ -262,15 +262,16 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Delivery
 
             try
             {
-                // Re-read under the lease: the snapshot may be stale, and another instance may have just acted.
-                ResourceElement resource = await _loader.GetSubscriptionAsync(subscriptionId, cancellationToken);
+                // Re-read under the lease: the snapshot may be stale, and another instance may have just acted. The state is read first:
+                // a subscription recreated after the resource read below stores a newer grant, which the cleanup then leaves in place.
                 SubscriptionState state = await _store.GetStateAsync(subscriptionId, cancellationToken);
+                ResourceElement resource = await _loader.GetSubscriptionAsync(subscriptionId, cancellationToken);
                 if (resource == null)
                 {
                     if (state != null)
                     {
                         _logger.LogInformation("Subscription {SubscriptionId} was deleted; removing its state and events.", subscriptionId);
-                        await _store.DeleteStateAsync(subscriptionId, cancellationToken);
+                        await _store.DeleteStateIfUnchangedAsync(state, cancellationToken);
                     }
 
                     return;
@@ -298,7 +299,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Delivery
             SubscriptionInfo info = subscription.Info;
             if (info == null)
             {
-                await DeactivateAsync(subscription.Id, state, cancellationToken);
+                await DeactivateAsync(subscription.Id, resource.VersionId, state, cancellationToken);
                 if (!SubscriptionStatusCodeExtensions.ParseSubscriptionStatus(subscription.RawStatus).IsErrorOrStopped())
                 {
                     SubscriptionInfo minimal = new() { Id = resource.Id, VersionId = resource.VersionId, Status = SubscriptionStatusCode.Requested };
@@ -310,13 +311,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Delivery
 
             if (info.Status is SubscriptionStatusCode.Off or SubscriptionStatusCode.EnteredInError)
             {
-                await DeactivateAsync(info.Id, state, cancellationToken, revokeGrant: true);
+                await DeactivateAsync(info.Id, info.VersionId, state, cancellationToken, revokeGrant: true);
                 return;
             }
 
             if (!subscription.IsValid)
             {
-                await DeactivateAsync(info.Id, state, cancellationToken);
+                await DeactivateAsync(info.Id, info.VersionId, state, cancellationToken);
                 await SetStatusAsync(info, SubscriptionStatusCode.Error, string.Join(" ", subscription.Errors), cancellationToken);
                 return;
             }
@@ -329,21 +330,21 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Delivery
                     return;
                 }
 
-                await DeactivateAsync(info.Id, state, cancellationToken);
+                await DeactivateAsync(info.Id, info.VersionId, state, cancellationToken);
                 await SetStatusAsync(info, SubscriptionStatusCode.Off, Core.Resources.SubscriptionNotAuthorizedForContent, cancellationToken);
                 return;
             }
 
             if (info.End.HasValue && info.End.Value <= Clock.UtcNow)
             {
-                await DeactivateAsync(info.Id, state, cancellationToken, revokeGrant: true);
+                await DeactivateAsync(info.Id, info.VersionId, state, cancellationToken, revokeGrant: true);
                 await SetStatusAsync(info, SubscriptionStatusCode.Off, Core.Resources.SubscriptionEnded, cancellationToken);
                 return;
             }
 
             if (IsErrorExpired(subscription))
             {
-                await DeactivateAsync(info.Id, state, cancellationToken, revokeGrant: true);
+                await DeactivateAsync(info.Id, info.VersionId, state, cancellationToken, revokeGrant: true);
                 await SetStatusAsync(info, SubscriptionStatusCode.Off, string.Format(CultureInfo.InvariantCulture, Core.Resources.SubscriptionErrorExpired, _configuration.MaxErrorHours), cancellationToken);
                 return;
             }
@@ -591,11 +592,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Delivery
             }
         }
 
-        private async Task DeactivateAsync(string subscriptionId, SubscriptionState state, CancellationToken cancellationToken, bool revokeGrant = false)
+        // The version the decision was made for: a client write since then stores a newer grant, which this leaves in place.
+        private async Task DeactivateAsync(string subscriptionId, string versionId, SubscriptionState state, CancellationToken cancellationToken, bool revokeGrant = false)
         {
             if (state?.ActivationTransactionId != null || (revokeGrant && state?.Grant != null))
             {
-                await _store.DeactivateAsync(subscriptionId, revokeGrant, cancellationToken);
+                int? version = int.TryParse(versionId, NumberStyles.None, CultureInfo.InvariantCulture, out int parsed) ? parsed : null;
+                await _store.DeactivateAsync(subscriptionId, revokeGrant, version, cancellationToken);
             }
         }
 

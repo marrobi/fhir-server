@@ -12,6 +12,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.Health.Fhir.Core.Configs;
 using Microsoft.Health.Fhir.Core.Extensions;
 using Microsoft.Health.Fhir.Core.Features.Context;
+using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.Core.Features.Security;
 using Microsoft.Health.Fhir.Core.Features.Subscriptions.Matching;
 
@@ -95,7 +96,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Authorization
         {
             EnsureArg.IsNotNull(grant, nameof(grant));
 
-            return SecurityModeMatches(grant) && RolesAllowRead(grant) && (!grant.Smart || ApplicableScopes(grant, resourceType).Any());
+            if (!SecurityModeMatches(grant))
+            {
+                return false;
+            }
+
+            DataActions roleActions = RoleActions(grant);
+            return grant.Smart ? ApplicableScopes(grant, resourceType, roleActions).Any() : (roleActions & ReadActions) != DataActions.None;
         }
 
         /// <summary>
@@ -109,7 +116,13 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Authorization
             EnsureArg.IsNotNull(grant, nameof(grant));
             EnsureArg.IsNotNull(snapshot, nameof(snapshot));
 
-            if (!SecurityModeMatches(grant) || !RolesAllowRead(grant))
+            if (!SecurityModeMatches(grant))
+            {
+                return false;
+            }
+
+            DataActions roleActions = RoleActions(grant);
+            if (!grant.Smart && (roleActions & ReadActions) == DataActions.None)
             {
                 return false;
             }
@@ -125,7 +138,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Authorization
                 return true;
             }
 
-            foreach (SubscriptionGrantScope scope in ApplicableScopes(grant, snapshot.ResourceType))
+            foreach (SubscriptionGrantScope scope in ApplicableScopes(grant, snapshot.ResourceType, roleActions))
             {
                 if (scope.SearchParameters.Count == 0)
                 {
@@ -134,7 +147,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Authorization
 
                 try
                 {
-                    if (_searchEvaluator.Matches(snapshot, _searchEvaluator.Parse(snapshot.ResourceType, scope.SearchParameters)))
+                    // As in SMART searches, a relative reference in a scope names a resource on this server, not one with the same
+                    // type and id elsewhere.
+                    List<Expression> expressions = _searchEvaluator.Parse(snapshot.ResourceType, scope.SearchParameters)
+                        .Select(e => e.AcceptVisitor(SmartScopeLocalReferenceRewriter.Instance, null))
+                        .ToList();
+                    if (_searchEvaluator.Matches(snapshot, expressions))
                     {
                         return true;
                     }
@@ -160,11 +178,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Authorization
             return !roleAuthorization || grant.RoleAuthorizationEnabled;
         }
 
-        private bool RolesAllowRead(SubscriptionGrant grant)
+        // The data actions the grant's roles allow under the current role configuration; every action when roles are not checked.
+        private DataActions RoleActions(SubscriptionGrant grant)
         {
             if (!(_securityConfiguration.Enabled && _securityConfiguration.Authorization.Enabled))
             {
-                return true;
+                return DataActions.All;
             }
 
             DataActions permitted = DataActions.None;
@@ -177,14 +196,15 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Authorization
                 }
             }
 
-            return (permitted & ReadActions) != DataActions.None;
+            return permitted;
         }
 
-        private static IEnumerable<SubscriptionGrantScope> ApplicableScopes(SubscriptionGrant grant, string resourceType)
+        // As in RoleBasedFhirAuthorizationService, a SMART scope only allows the actions the roles also allow.
+        private static IEnumerable<SubscriptionGrantScope> ApplicableScopes(SubscriptionGrant grant, string resourceType, DataActions roleActions)
         {
             return grant.Scopes.Where(s =>
                 (string.Equals(s.Resource, resourceType, StringComparison.Ordinal) || string.Equals(s.Resource, AllResources, StringComparison.OrdinalIgnoreCase)) &&
-                (s.DataActions & ReadActions) != DataActions.None);
+                (s.DataActions & roleActions & ReadActions) != DataActions.None);
         }
     }
 }

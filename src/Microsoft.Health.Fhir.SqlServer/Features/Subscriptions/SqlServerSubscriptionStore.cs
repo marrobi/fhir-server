@@ -76,12 +76,14 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Subscriptions
             return states.Count > 0 ? states[0] : null;
         }
 
-        public async Task SaveGrantAsync(string subscriptionId, string contentHash, string grant, CancellationToken cancellationToken)
+        public async Task SaveGrantAsync(string subscriptionId, string contentHash, string grant, int? resourceVersion, bool retirePendingEvents, CancellationToken cancellationToken)
         {
             await using SqlCommand cmd = Procedure("dbo.SaveSubscriptionGrant");
             cmd.Parameters.AddWithValue("@SubscriptionId", subscriptionId);
             cmd.Parameters.AddWithValue("@ContentHash", contentHash);
             cmd.Parameters.AddWithValue("@GrantJson", grant);
+            cmd.Parameters.Add(new SqlParameter("@ResourceVersion", SqlDbType.Int) { Value = resourceVersion.HasValue ? resourceVersion.Value : DBNull.Value });
+            cmd.Parameters.AddWithValue("@RetirePending", retirePendingEvents);
             await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
         }
 
@@ -89,6 +91,17 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Subscriptions
         {
             await using SqlCommand cmd = Procedure("dbo.DeleteSubscriptionState");
             cmd.Parameters.AddWithValue("@SubscriptionId", subscriptionId);
+            await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
+        }
+
+        public async Task DeleteStateIfUnchangedAsync(SubscriptionState state, CancellationToken cancellationToken)
+        {
+            EnsureArg.IsNotNull(state, nameof(state));
+
+            await using SqlCommand cmd = Procedure("dbo.DeleteSubscriptionState");
+            cmd.Parameters.AddWithValue("@SubscriptionId", state.SubscriptionId);
+            cmd.Parameters.AddWithValue("@CheckGrantResourceVersion", true);
+            cmd.Parameters.Add(new SqlParameter("@GrantResourceVersion", SqlDbType.Int) { Value = state.GrantResourceVersion.HasValue ? state.GrantResourceVersion.Value : DBNull.Value });
             await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
         }
 
@@ -102,11 +115,12 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Subscriptions
             return (long)output.Value;
         }
 
-        public async Task DeactivateAsync(string subscriptionId, bool revokeGrant, CancellationToken cancellationToken)
+        public async Task DeactivateAsync(string subscriptionId, bool revokeGrant, int? resourceVersion, CancellationToken cancellationToken)
         {
             await using SqlCommand cmd = Procedure("dbo.DeactivateSubscription");
             cmd.Parameters.AddWithValue("@SubscriptionId", subscriptionId);
             cmd.Parameters.AddWithValue("@RevokeGrant", revokeGrant);
+            cmd.Parameters.Add(new SqlParameter("@ResourceVersion", SqlDbType.Int) { Value = resourceVersion.HasValue ? resourceVersion.Value : DBNull.Value });
             await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
         }
 
@@ -238,9 +252,13 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Subscriptions
         /// <param name="activationVersion">
         /// The activation counter read before the subscription states the events were matched with, or null to skip the check.
         /// </param>
+        /// <param name="activationMargin">
+        /// How far, in transaction ids, before a subscription's activation the events may be. Pass the margin the matcher used
+        /// (<see cref="SubscriptionEventProcessor.ActivationMargin"/>), so events it accepted are not dropped.
+        /// </param>
         /// <param name="cancellationToken">The cancellation token.</param>
         /// <returns>False, with nothing written, when a subscription was activated after <paramref name="activationVersion"/> was read.</returns>
-        public async Task<bool> EnqueueAsync(IReadOnlyList<SubscriptionEventCandidate> events, string cursorId, long cursorPosition, long? activationVersion, CancellationToken cancellationToken)
+        public async Task<bool> EnqueueAsync(IReadOnlyList<SubscriptionEventCandidate> events, string cursorId, long cursorPosition, long? activationVersion, long activationMargin, CancellationToken cancellationToken)
         {
             EnsureArg.IsNotNullOrWhiteSpace(cursorId, nameof(cursorId));
             EnsureArg.IsNotNull(events, nameof(events));
@@ -271,6 +289,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Subscriptions
             cmd.Parameters.AddWithValue("@CursorId", cursorId);
             cmd.Parameters.AddWithValue("@CursorTransactionId", cursorPosition);
             cmd.Parameters.Add(new SqlParameter("@ActivationVersion", SqlDbType.BigInt) { Value = activationVersion.HasValue ? activationVersion.Value : DBNull.Value });
+            cmd.Parameters.AddWithValue("@ActivationMargin", activationMargin);
             SqlParameter stale = cmd.Parameters.Add("@IsStale", SqlDbType.Bit);
             stale.Direction = ParameterDirection.Output;
             await cmd.ExecuteNonQueryAsync(_sqlRetryService, _logger, cancellationToken);
@@ -279,7 +298,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Subscriptions
 
         /// <summary>
         /// Reads the activation counter. Read it before the subscription states used for matching, and pass it to
-        /// <see cref="EnqueueAsync(IReadOnlyList{SubscriptionEventCandidate}, string, long, long?, CancellationToken)"/>.
+        /// <see cref="EnqueueAsync(IReadOnlyList{SubscriptionEventCandidate}, string, long, long?, long, CancellationToken)"/>.
         /// </summary>
         /// <param name="cancellationToken">The cancellation token.</param>
         /// <returns>The counter; zero before the first activation.</returns>
@@ -406,6 +425,7 @@ COMMIT TRANSACTION");
                 Error = reader.IsDBNull(6) ? null : reader.GetString(6),
                 ContactFailures = reader.GetInt32(7),
                 NextContactUtc = reader.IsDBNull(8) ? null : AsUtc(reader.GetDateTime(8)),
+                GrantResourceVersion = reader.IsDBNull(9) ? null : reader.GetInt32(9),
             };
         }
 

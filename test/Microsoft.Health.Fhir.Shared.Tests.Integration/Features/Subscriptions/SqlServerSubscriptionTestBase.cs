@@ -130,12 +130,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Subscriptions
             var authorizer = new SubscriptionAuthorizer(Options.Create(new SecurityConfiguration()), searchEvaluator);
             var processor = new SubscriptionEventProcessor(new SubscriptionMatcher(searchEvaluator, fhirPath), authorizer, XUnitLogger<SubscriptionEventProcessor>.Create(Output), options);
 
-            var reader = new SqlResourceChangeReader(
-                Sql.SqlServerFhirDataStore.StoreClient,
-                Sql.SqlServerFhirModel,
-                new CompressedRawResourceConverter(),
-                Fixture.Deserializer,
-                XUnitLogger<SqlResourceChangeReader>.Create(Output));
+            SqlResourceChangeReader reader = CreateReader();
             var changeFeed = new SqlServerFhirResourceChangeDataStore(Sql.SqlConnectionWrapperFactory, NullLogger<SqlServerFhirResourceChangeDataStore>.Instance, Sql.SchemaInformation);
             ITransactionEventSource[] sources =
             [
@@ -156,32 +151,32 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Subscriptions
                 Metrics);
         }
 
-        private protected TransactionsEventSource CreateTransactionsSource()
+        private protected SqlResourceChangeReader CreateReader()
         {
-            var reader = new SqlResourceChangeReader(
+            return new SqlResourceChangeReader(
                 Sql.SqlServerFhirDataStore.StoreClient,
                 Sql.SqlServerFhirModel,
                 new CompressedRawResourceConverter(),
                 Fixture.Deserializer,
                 XUnitLogger<SqlResourceChangeReader>.Create(Output));
+        }
+
+        private protected TransactionsEventSource CreateTransactionsSource()
+        {
+            SqlResourceChangeReader reader = CreateReader();
             return new TransactionsEventSource(reader, Options.Create(Configuration), XUnitLogger<TransactionsEventSource>.Create(Output), Metrics) { LateCheckPeriod = TimeSpan.Zero };
         }
 
         private protected ResourceChangeDataEventSource CreateChangeFeedSource()
         {
-            var reader = new SqlResourceChangeReader(
-                Sql.SqlServerFhirDataStore.StoreClient,
-                Sql.SqlServerFhirModel,
-                new CompressedRawResourceConverter(),
-                Fixture.Deserializer,
-                XUnitLogger<SqlResourceChangeReader>.Create(Output));
+            SqlResourceChangeReader reader = CreateReader();
             var changeFeed = new SqlServerFhirResourceChangeDataStore(Sql.SqlConnectionWrapperFactory, NullLogger<SqlServerFhirResourceChangeDataStore>.Instance, Sql.SchemaInformation);
             return new ResourceChangeDataEventSource(changeFeed, reader, Options.Create(new CoreFeatureConfiguration { SupportsResourceChangeCapture = ChangeCaptureEnabled }));
         }
 
         protected async Task ActivateSubscriptionAsync(string id)
         {
-            await Store.SaveGrantAsync(id, Converter.Subscription.ComputeContentHash(), new SubscriptionGrant { ContentHash = Converter.Subscription.ComputeContentHash() }.Serialize(), CancellationToken.None);
+            await Store.SaveGrantAsync(id, Converter.Subscription.ComputeContentHash(), new SubscriptionGrant { ContentHash = Converter.Subscription.ComputeContentHash() }.Serialize(), resourceVersion: null, retirePendingEvents: false, CancellationToken.None);
             await AdvanceVisibilityAsync();
             await Store.ActivateAsync(id, CancellationToken.None);
         }
@@ -195,7 +190,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Subscriptions
         /// <returns>A task.</returns>
         protected async Task ActivateAtAsync(string id, long activationTransactionId = 100)
         {
-            await Store.SaveGrantAsync(id, "h", "{}", CancellationToken.None);
+            await Store.SaveGrantAsync(id, "h", "{}", resourceVersion: null, retirePendingEvents: false, CancellationToken.None);
             await Store.ActivateAsync(id, CancellationToken.None);
             ExecuteSql($"UPDATE dbo.SubscriptionStates SET ActivationTransactionId = {activationTransactionId} WHERE SubscriptionId = '{id}'");
         }
@@ -234,7 +229,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Subscriptions
             await Sql.SqlServerFhirDataStore.StoreClient.MergeResourcesAdvanceTransactionVisibilityAsync(CancellationToken.None);
         }
 
-        protected static SubscriptionEventCandidate Candidate(string subscriptionId, long transactionId, long surrogateId, SubscriptionEventStatus status = SubscriptionEventStatus.Pending)
+        protected static SubscriptionEventCandidate Candidate(string subscriptionId, long transactionId, long surrogateId, SubscriptionEventStatus status = SubscriptionEventStatus.Pending, DateTimeOffset? lastModified = null)
         {
             return new SubscriptionEventCandidate(
                 subscriptionId,
@@ -246,7 +241,7 @@ namespace Microsoft.Health.Fhir.Tests.Integration.Features.Subscriptions
                     ResourceType = "Encounter",
                     ResourceId = "e" + surrogateId,
                     Version = 1,
-                    LastModified = DateTimeOffset.UtcNow,
+                    LastModified = lastModified ?? DateTimeOffset.UtcNow,
                 },
                 status);
         }

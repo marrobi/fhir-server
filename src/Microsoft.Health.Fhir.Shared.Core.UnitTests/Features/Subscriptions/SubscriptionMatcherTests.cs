@@ -63,6 +63,26 @@ namespace Microsoft.Health.Fhir.Core.UnitTests.Features.Subscriptions
             Assert.Equal(expected, outcome);
         }
 
+        [Theory]
+        [InlineData("Encounter?_id=e1", MatchOutcome.Match, MatchOutcome.NoMatch)] // the criteria name a type
+        [InlineData("Resource?_id=e1", MatchOutcome.Match, MatchOutcome.Match)] // the base type covers every type
+        [InlineData("_id=e1", MatchOutcome.Match, MatchOutcome.Match)]
+        public void GivenABaseTypeTriggerWhoseCriteriaNameAType_WhenResourcesOfDifferentTypesShareTheId_ThenOnlyThatTypeMatches(string current, MatchOutcome encounterOutcome, MatchOutcome observationOutcome)
+        {
+            // Arrange
+            SubscriptionTopicInfo topic = Topic(new TopicResourceTrigger { Resource = "Resource", QueryCriteria = new TopicQueryCriteria { Current = current } });
+            Observation observation = InMemorySearchEvaluatorTests.CreateObservation();
+            observation.Id = "e1";
+
+            // Act
+            MatchOutcome encounter = _matcher.Match(topic, [], SubscriptionTestFixture.Change(Enc("e1", InProgress())));
+            MatchOutcome other = _matcher.Match(topic, [], SubscriptionTestFixture.Change(observation));
+
+            // Assert
+            Assert.Equal(encounterOutcome, encounter);
+            Assert.Equal(observationOutcome, other);
+        }
+
         [Fact]
         public void GivenAReCreateAfterDelete_WhenMatched_ThenItIsACreate()
         {

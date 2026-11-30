@@ -27,7 +27,6 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Matching
         private readonly SubscriptionAuthorizer _authorizer;
         private readonly ILogger<SubscriptionEventProcessor> _logger;
         private readonly bool _notifyHistoricalVersions;
-        private readonly long _activationMargin;
 
         public SubscriptionEventProcessor(SubscriptionMatcher matcher, SubscriptionAuthorizer authorizer, ILogger<SubscriptionEventProcessor> logger, IOptions<SubscriptionsConfiguration> configuration = null)
         {
@@ -38,8 +37,14 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Matching
 
             // Transaction ids encode SQL time, so a write after activation can get a lower id if the clock steps back.
             double lagSeconds = Math.Max(0, configuration?.Value?.TransactionReadLagSeconds ?? 0);
-            _activationMargin = new DateTimeOffset(DateTime.MinValue.AddSeconds(lagSeconds), TimeSpan.Zero).ToId();
+            ActivationMargin = new DateTimeOffset(DateTime.MinValue.AddSeconds(lagSeconds), TimeSpan.Zero).ToId();
         }
+
+        /// <summary>
+        /// Gets how far, in transaction ids, a change may precede a subscription's activation and still be matched. Storing the
+        /// events must apply the same margin.
+        /// </summary>
+        public long ActivationMargin { get; }
 
         /// <summary>
         /// Returns a predicate that is true for the resource types some subscription's topic has a trigger for. Built once per
@@ -87,7 +92,7 @@ namespace Microsoft.Health.Fhir.Core.Features.Subscriptions.Matching
 
                 foreach (RegisteredSubscription subscription in subscriptions)
                 {
-                    if (!subscription.IsMatchable || change.TransactionId <= subscription.State.ActivationTransactionId.Value - _activationMargin)
+                    if (!subscription.IsMatchable || change.TransactionId <= subscription.State.ActivationTransactionId.Value - ActivationMargin)
                     {
                         continue;
                     }

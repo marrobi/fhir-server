@@ -2,12 +2,13 @@
 GO
 -- Appends matched events to subscription outboxes and advances the event pump cursor in one transaction (ADR-2611).
 -- Event numbers continue each subscription's counter. Events for subscriptions that are not activated, or for transactions
--- at or before the activation watermark, are dropped. Replays are idempotent: existing events are not inserted again,
+-- at or before the activation watermark less @ActivationMargin, are dropped. The margin is the one the matcher applies, because
+-- transaction ids encode SQL time and a write after activation can get a lower id when the clock steps back. Replays are idempotent: existing events are not inserted again,
 -- so they cannot consume extra event numbers, and the cursor never moves backwards.
 -- @ActivationVersion is the activation counter the caller read before the subscription states it matched with. If a
 -- subscription was activated since, the events may be missing it, so nothing is written and @IsStale is set: the caller
 -- must match the same changes again with fresh states.
-CREATE PROCEDURE dbo.EnqueueSubscriptionEvents @Events dbo.SubscriptionEventList READONLY, @CursorId varchar(100), @CursorTransactionId bigint, @ActivationVersion bigint = NULL, @IsStale bit = 0 OUT
+CREATE PROCEDURE dbo.EnqueueSubscriptionEvents @Events dbo.SubscriptionEventList READONLY, @CursorId varchar(100), @CursorTransactionId bigint, @ActivationVersion bigint = NULL, @IsStale bit = 0 OUT, @ActivationMargin bigint = 0
 AS
 set nocount on
 set xact_abort on
@@ -53,7 +54,7 @@ BEGIN TRY
       FROM @Events E
            JOIN dbo.SubscriptionStates S WITH (UPDLOCK, HOLDLOCK) ON S.SubscriptionId = E.SubscriptionId
       WHERE S.ActivationTransactionId IS NOT NULL
-        AND E.TransactionId > S.ActivationTransactionId
+        AND E.TransactionId > S.ActivationTransactionId - @ActivationMargin
         AND NOT EXISTS (SELECT * FROM dbo.SubscriptionEvents X WHERE X.SubscriptionId = E.SubscriptionId AND X.TransactionId = E.TransactionId AND X.ResourceTypeId = E.ResourceTypeId AND X.ResourceSurrogateId = E.ResourceSurrogateId)
 
   UPDATE S
