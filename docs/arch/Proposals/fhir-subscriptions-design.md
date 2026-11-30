@@ -6,7 +6,7 @@ Status: Draft proposal. [ADR-2611: FHIR Topic-Based Subscriptions](../adr-2611-f
 
 ## Summary
 
-- **What customers get:** standard FHIR notifications when resources change. Clients define a topic, subscribe with filters, and receive notifications at their own HTTPS endpoint. R4 (Backport IG) is the main target. R4B and R5 are also supported.
+- **What customers get:** standard FHIR notifications when resources change. Clients define a topic, subscribe with filters, and receive notifications at their own HTTPS endpoint. The server does the matching, so receivers get only matching changes, in order, with gap detection. R4 (Backport IG) is the main target. R4B and R5 are also supported.
 - **v1 scope:**
   - API-defined topics on all versions. R4 uses `Basic` resources.
   - The rest-hook channel with handshake.
@@ -20,6 +20,7 @@ Status: Draft proposal. [ADR-2611: FHIR Topic-Based Subscriptions](../adr-2611-f
   - One worker limits throughput.
   - Changes whose history is gone cannot always be notified.
   - Two new SQL tables, and extra database reads.
+- **Channels:** webhooks in v1, with a channel contract that can be extended. A managed-identity Azure Service Bus channel is the next step ([section 6.6](#66-delivery-channels-and-deployment)).
 - **Delivery:** five PRs into `main`, each off by default ([section 8](#8-delivery-plan-and-code-placement)).
 - **Open decisions:** see [Decisions requested](../adr-2611-fhir-subscriptions.md#decisions-requested) in the ADR.
 
@@ -201,7 +202,8 @@ Filters and criteria are evaluated **in memory** against the changed resource an
 | Channel | Spec | Support |
 |---|---|---|
 | `rest-hook` (HTTPS `POST` of the notification Bundle) | Core | ✅ v1 |
-| Custom Azure channels: Event Grid, Service Bus, Storage (custom `channelType` codes, managed identity) | Allowed | ⏳ Later |
+| Azure Service Bus (custom `channelType` code, managed identity) | Allowed | ⏳ Next, after v1 (ADR option G, [6.6](#66-delivery-channels-and-deployment)) |
+| Other Azure channels: Event Grid, Event Hubs, Storage | Allowed | ⏳ Later |
 | `websocket` (and `$get-ws-binding-token`) | Core | ❌ No |
 | `email` | Core | ❌ No |
 | `message` (FHIR Messaging Bundle) | Core | ❌ No |
@@ -231,6 +233,7 @@ Filters and criteria are evaluated **in memory** against the changed resource an
 | **Access captured on API writes.** On create or update, the server stores a grant with the caller's identity, roles, SMART scopes and compartment. The caller needs search access (`read` or `search`, not read-by-id alone) to each resource type in the topic, because a subscription acts as a standing search. A write by another identity that leaves the content unchanged keeps the stored grant. | SHALL enforce policy | ✅ v1 |
 | **Access checked for every event and payload level**, including retries and status counts. The worker checks the grant before assigning an event number, so changes outside the grant are not numbered or sent (R5 §3.9.8). Delivery checks again for local revocation. A denial at that point may leave a numbered gap. | SHOULD | ✅ v1. The grant cannot see access removed in the identity provider. Local controls are checks against current server roles, an administrator switching the subscription `off` or deleting it, the client's own `end`, and the optional `MaxLifetimeDays`. Renewing through the API by the same identity captures a fresh grant. |
 | New `DataActions.SubscriptionTopic` permission. It is required when **either the existing or the new** resource is a topic (R4B and R5 `SubscriptionTopic`, or R4 `Basic` with the topic code). This covers create, update, delete and conditional writes. Reading and searching topics needs only `Read`. | Server policy | ✅ v1. Follows the `DataActions.SearchParameter` pattern. `DataActions.All` must include it. |
+| **What the grant limits.** Server roles grant data actions on all resource types. For an identity without SMART scopes, the per-event check passes every event or none. Limits by resource type or population come only from SMART scopes, scope search parameters and the patient compartment. Topic filters are set by the subscription's creator, so they are not a security boundary. An `id-only` notification still shows that a matching resource exists and when it changed. | – | ✅ v1, documented. A service that creates subscriptions for third parties must enforce each party's access itself ([6.6](#66-delivery-channels-and-deployment)). |
 | **Validation when stored resources are loaded.** `$import` and bulk update skip API validation, so the registry validates topics and subscriptions again before use (design decision 8). | Server policy | ✅ v1. Stops imported subscriptions from bypassing endpoint or access checks. |
 | HTTPS-only endpoints, an optional host allow-list, and blocking of non-public addresses | Recommended | ✅ v1. Loopback and private networks are allowed only when listed in `AllowedPrivateNetworks`. Link-local (including cloud metadata), the Azure platform address `168.63.129.16`, multicast and reserved addresses are never allowed. `AllowHttpEndpoints` is for local development only. Private delivery on the managed service is an open question (section 10.1). |
 | Limiting `full-resource` per client or role, beyond the normal access checks | MAY | ⏳ Later |
@@ -333,10 +336,12 @@ Both SQL sources implement `ITransactionEventSource`, and both only read existin
 
 The prototype implements both sources. The ADR recommends shipping only `Transactions` in v1 (ADR decisions 1 and 2).
 
-**Alternative outside the server: matching from Azure Health Data Services events (ADR option A6).** A separate service would receive resource created, updated and deleted events through Event Grid and a Service Bus queue. For each event, it would read the named version, and the previous version where needed, then match in memory and send notifications. It could reuse this design's evaluator and R4 topic converter, and needs no change to the managed service. It was not chosen because:
+**Alternative outside the server: matching from Azure Health Data Services events (ADR option A6).** This is what managed service customers build today. A separate service would receive resource created, updated and deleted events through Event Grid and a Service Bus queue. For each event, it would read the named version, and the previous version where needed, then match in memory and send notifications. It could reuse this design's evaluator and R4 topic converter, and needs no change to the managed service. It was not chosen because:
 
 - **It applies to the managed service only.** This server does not emit Event Grid events.
 - **It needs more services.** An Event Grid subscription, a Service Bus queue, a compute host and a state store each need deployment, monitoring and budget.
+- **It reads every change.** Events carry no resource content, so the service reads each changed resource, and the previous version for transition rules, before it can match.
+- **Events are unordered and can lag.** Event Grid delivery is at-least-once with no order guarantee, and large imports can delay events by days ([Events FAQ](https://learn.microsoft.com/azure/healthcare-apis/events/events-faqs)).
 - **Its contract is weaker.** It reads with its own identity, not a grant captured from the subscriber's request. It cannot provide `$status`, control `Subscription.status`, or validate API writes without a gateway in front of the API.
 - **Order and replay are its own job.** Service Bus keeps each event until it is completed, and failed messages can go to dead-letter storage. The service must rebuild version order itself, and keep any events it needs to replay. Coverage is limited to what the events source records.
 - **Custom search parameters** must be loaded into the external evaluator.
@@ -431,7 +436,7 @@ All settings are under `FhirServer:Subscriptions`. **PG** marks defaults the pro
 | `EventSource` | `Transactions` | Change source. Cannot change after first use. **PG** |
 | `NotifyHistoricalVersions` | `false` | Whether history rows loaded by `$import` notify. **PG** |
 | `UnversionedResourceTypes` | `AllowWithGaps` | Whether topics are allowed on `no-version` types (`RequireHistory` rejects them). **PG** |
-| `MaxLifetimeDays` | `0` (never expire) | Optional maximum lifetime. When it is set, the server caps `end`, and expired subscriptions are switched `off`, never deleted. The prototype currently defaults to 365, which must change to match. **PG** |
+| `MaxLifetimeDays` | `0` (never expire) | Optional maximum lifetime. When it is set, the server caps `end`, and expired subscriptions are switched `off`, never deleted. **PG** |
 | `MaxActiveSubscriptions` | 1000 | Cap on active subscriptions. Not yet measured. |
 | `MaxHistoryCleanupHoldHours` | 24 | Minimum time invisible history is kept while the feature is on. |
 | `TransactionReadLagSeconds` | 5 | Read margin for SQL clock steps, also applied before activation. |
@@ -448,6 +453,79 @@ All settings are under `FhirServer:Subscriptions`. **PG** marks defaults the pro
 | `AllowedEndpointHosts` | empty (any public host) | Optional host allow-list. `*.` matches subdomains. |
 | `AllowHttpEndpoints` | `false` | For local development only. |
 | `AllowedPrivateNetworks` | empty (public addresses only) | CIDR ranges, such as `10.20.0.0/16`, of loopback or private networks that may receive notifications. For self-hosted servers whose webhooks are on the same private network. Cannot allow link-local, metadata, platform, multicast or reserved addresses. |
+
+### 6.6 Delivery channels and deployment
+
+**Webhook limits.** In v1 the server sends notifications as HTTPS `POST` requests (`rest-hook`).
+
+- Credentials are headers stored in the `Subscription` resource (ADR option C). The server cannot present an OAuth token or a client certificate.
+- A hosted service can only reach public endpoints (10.1).
+- Any non-2xx response is a failure. A failed event holds back later events for that subscription. There is no dead-letter queue.
+
+**Third-party subscribers.** The grant does not separate subscribers when a service identity creates the subscriptions (3.7). The recommended layout:
+
+1. A trusted service creates each subscription, and sets its topic and filters from its own records. Subscribers cannot create or change subscriptions.
+2. The server sends `id-only` notifications to that service, or to its queue.
+3. The service checks each subscriber's approval and forwards notifications.
+4. Subscribers read resources through an API that enforces their access.
+
+**Relay for receivers that need OAuth or mutual TLS.** A gateway such as Azure API Management can sit between the server and the receiver.
+
+- The subscription endpoint is a relay route. The relay checks a per-route key from the subscription header. With ADR option C4, it would check the server's managed-identity token instead.
+- The relay removes that credential, adds the receiver's credential (an OAuth token or a client certificate from Key Vault), and forwards the request.
+- It must return the receiver's status code unchanged and must not retry, so the server's retries, event numbers and `error` status stay correct.
+- Its timeout must be shorter than the subscription's timeout.
+- Handshakes and heartbeats must pass through it.
+- Body logging must be off, because notifications can hold health data.
+- Changing the relay key changes the subscription's content, so pending events are retired and a new handshake is needed.
+
+**Channel contract (ADR option G2).** In v1 the contract is tied to webhooks. Two changes let new channels be added without breaking it:
+
+- Each channel validates its own endpoint and headers. Today the validator applies the `https` endpoint policy and the HTTP header rules to every channel. The webhook channel keeps those checks, so its behaviour does not change.
+- Channels receive the notification type, event numbers, topic and focus, as well as the payload text.
+
+**Azure Service Bus channel (after v1).**
+
+| Aspect | Design |
+|---|---|
+| Subscription | R4: `backport-channel-type` extension with a custom code. R5: custom `channelType` code. The endpoint is an `sb://` queue or topic URL. No headers. |
+| Identity | The server's managed identity, with the Service Bus Data Sender role on that queue or topic only |
+| Allowed endpoints | Only namespaces listed in server settings |
+| Message body | The same notification Bundle that a webhook receives |
+| Message properties | `MessageId` = subscription ID and event number, so Service Bus drops duplicates. `SessionId` = subscription ID, which keeps order. Plus notification type, topic, event number and focus type and ID. |
+| Handshake | A successful send of a handshake message makes the subscription `active`. |
+| Failures | Only send failures, such as a removed role or namespace, count. Receivers use Service Bus retries and dead-lettering. |
+| Heartbeat | Optional. It adds little, because the queue holds messages while the receiver is down. |
+| Code | Its own project, so Core takes no Azure SDK dependency. Its own ADR. |
+| Managed service | Private namespaces need private outbound connections (10.1). |
+
+### 6.7 Recovery from error
+
+This is the behaviour of ADR option E2. The spec says a server SHOULD set `error` when a notification fails and `active` again when one succeeds, and MAY set `off` after consistent failure ([R5 Subscriptions, managing subscriptions and errors](https://hl7.org/fhir/R5/subscriptions.html)). It does not say whether the server should try again while in `error`. Without automatic recovery, one failed handshake, one missed heartbeat or an outage of about 30 seconds would stop notifications until someone reset the subscription.
+
+| Situation | Behaviour |
+|---|---|
+| Handshake fails | The subscription stays `requested`. The handshake is retried with exponential back-off (2, 4, 8 and 16 seconds by default). After `MaxDeliveryAttempts` (5) failures, it moves to `error`. |
+| Heartbeat fails | The subscription stays `active`, and the heartbeat is retried in the same way. After 5 failures, it moves to `error`. |
+| Notification fails | The same events are retried with their original event numbers. After 5 failures, the subscription moves to `error`. |
+| In `error` | Matching continues for subscriptions that were active, and their events wait. The server sends a recovery handshake, with the gap doubling after each failure up to 15 minutes. A failed check updates only the error that `$status` reports. It does not write the `Subscription`, so it adds no history and does not restart the `MaxErrorHours` clock. |
+| A recovery handshake succeeds | The subscription returns to `active` with its original activation point, so waiting events are sent in event-number order with their original numbers. A subscription that was never active is activated now. |
+| The client writes the subscription | Any API write resets the back-off, so a fixed endpoint gets a handshake straight away. Setting `requested` still works as a manual retry. |
+| `MaxErrorHours` | `0` by default: the subscription stays in `error`, and its events are kept until the endpoint answers or the subscription is switched `off` or deleted. When it is set, it counts from when the subscription entered `error`. After that, the server sets `off` and discards the waiting events (ADR decision 10). |
+| The subscription is invalid, its topic is missing, or its grant is no longer valid | No recovery checks. A working endpoint does not fix these. |
+| Several server instances | The per-subscription lease means only one instance sends a check at a time. The back-off is stored in `dbo.SubscriptionStates`, so it survives restarts and is shared. |
+
+**Gap before activation.** Nothing is matched before the first successful handshake (6.3, rule 4). A client that needs earlier changes runs a catch-up search after activation, for example with `_lastUpdated` from when it created the subscription.
+
+**Monitoring.** Alert on `Subscriptions.InError` above zero for longer than an agreed time, and on `Subscriptions.OldestPendingEventAge` above the latency target. `Subscriptions.PendingEvents` shows how fast a backlog grows. These alerts and the hazard log entry for unreachable webhooks are part of the release gate (section 7).
+
+### 6.8 Topic changes
+
+A subscription names its topic by canonical URL. Its content hash, and so its grant, covers the URL but not the topic's content. When a topic author adds a trigger type, adds a base type such as `Resource`, or loosens the criteria, every subscription on that topic matches the new changes at once.
+
+Each event is still checked against the grant, so a subscriber never receives anything its creator cannot read. However, the endpoint can belong to someone else. A creator who agreed to send Encounters to a partner's endpoint can find Observations going there too, after a topic edit the creator did not make. R5 topics can carry a `version`, and a subscription can name a versioned canonical (`url|version`) to pin one version.
+
+With ADR option F1, topic authors publish changes that widen a topic as a new topic resource, with a new version or canonical, and leave the old one in place. Creators who need a fixed scope name a versioned canonical.
 
 ## 7. v1 release gate
 
@@ -485,14 +563,26 @@ v1 ships only when all of these pass:
 
 ### 8.1 PR phasing
 
-The ADR compares four options: one PR, a series of PRs into `main`, a feature branch, and a thin slice first. It recommends **a series of PRs into `main` (option D2)**, and lists the sequence and the feature and test line counts for each PR. The rules for that plan:
+The ADR compares four options: one PR, a series of PRs into `main`, a feature branch, and a thin slice first. It recommends **a series of PRs into `main` (option D2)**. Line counts are measured on the prototype branch, grouped by the PR each file would belong to, and rounded.
+
+| PR | Content | Feature lines | Test lines | Main reviewers |
+|---|---|---|---|---|
+| 1 | `DataActions.SubscriptionTopic` permission, `Subscriptions` settings, feature flag | 200 | Small; tests to be added | Security |
+| 2 | In-memory search and FHIRPath evaluator (standalone, reusable) | 650 | 200 | Search |
+| 3 | Subscription and topic models, version converters, R4 `Basic` topic profile, validation on API writes, authorization grant capture | 3,900 (including 1,000 of profile JSON and 700 of generated resource strings) | 1,600 | FHIR, Security |
+| 4 | SQL schema, `Transactions` source, event worker, event store, registry, matching | 3,600 | 2,100 | SQL |
+| 5 | Delivery service, channel contract, rest-hook channel, handshake, notification bundles, `$status`, CapabilityStatement, metrics, E2E tests | 2,300 | 2,600 | FHIR, API |
+| Docs | User guide, example requests and local sample, with PR 5 | 1,200 | – | FHIR |
+| Deferred | `ResourceChangeData` source (ADR decision 2) | 330 | 160 | SQL |
+
+The rules for that plan:
 
 - **ADR first.** Feature PRs open only after ADR-2611 is accepted. Each PR links to the ADR and to the sections of this proposal it implements.
 - **Each PR stands alone.** Each one builds, passes CI, has its own unit tests, and changes nothing while `Subscriptions:Enabled=false`.
 - **The feature stays dark until the last PR.** Until PR 5 merges, `Enabled=true` is unsupported, and the CapabilityStatement does not advertise subscriptions.
 - **Schema in one PR.** The schema migration is in PR 4, in its own commit, with the static index and query review that [`AGENTS.md`](../../../AGENTS.md) requires. The schema version number is agreed with the SQL owners when PR 4 opens.
 - **Defer the second source.** The `ResourceChangeData` source is not in the series unless the PG requires it (ADR decision 2).
-- **Strict scope.** Only subscriptions. SQL-on-FHIR, analytics and new channels are separate proposals.
+- **Strict scope.** Only subscriptions. SQL-on-FHIR, analytics and new channels are separate proposals. The channel contract change (ADR option G2) is in PR 5, so new channels need no breaking change.
 
 ### 8.2 Code placement
 
@@ -534,6 +624,7 @@ The ADR compares four options: one PR, a series of PRs into `main`, a feature br
 | Payload | Event Grid schema: resource type, ID, version and account. No resource body. | FHIR notification Bundle, with `empty`, `id-only` or `full-resource` content |
 | Source | `ResourceChangeData` (presumed) | `Transactions` and `Resource.TransactionId` |
 | Order and replay | No order guarantee and no replay | Ordered by event number per subscription. Unsent events are kept. `$events` replay comes after v1. |
+| Delivery security | Managed identity and Private Link to Azure targets | v1: webhooks, with credentials in headers (ADR option C). Next: managed-identity Service Bus channel (ADR option G). |
 
 **Rules: existing events do not change.**
 
@@ -556,7 +647,7 @@ The ADR compares four options: one PR, a series of PRs into `main`, a feature br
 **Product positioning:**
 
 - **Complementary features.** Events distribute resource changes through Azure. Subscriptions give FHIR-standard, client-managed filters, for example for Da Vinci or Backport IG clients.
-- **Separate event types.** The later Azure Event Grid channel sends FHIR notification Bundles to a customer-owned topic. It must not reuse the `Microsoft.HealthcareApis.*` event types, to avoid confusion.
+- **Separate event types.** Later Azure channels send FHIR notification Bundles to a customer-owned queue or topic. An Event Grid channel must not reuse the `Microsoft.HealthcareApis.*` event types, to avoid confusion.
 - **Out of scope.** Moving the managed events publisher to the transaction-log worker would need its own ADR. It would have to handle the same clock and history limits, and it would not add hard delete coverage.
 
 ## 10. Assumptions and risks
@@ -571,7 +662,8 @@ The open decisions are listed once, in the ADR's [Decisions requested](../adr-26
 | `ResourceChangeData` retention is managed by the events pipeline | A change-feed reader that falls behind could lose events. | Managed service team |
 | The `TABLOCK, HOLDLOCK` reader has an acceptable effect on writes | Applies only if the change-feed source is chosen. | SQL owners |
 | A 5-second read margin covers SQL clock steps in production | Prototype laptops saw steps of about 0.7 seconds. Production behaviour is not measured. | SQL owners |
-| How the managed service delivers notifications to webhooks on a customer's private network | Many clinical integrations accept traffic only over private networks. The service runs outside the customer's virtual network, so a private address it resolves is on the service's own network, not the customer's. `AllowedPrivateNetworks` must stay empty there, or it opens request forgery into the service. Private delivery needs a managed outbound path, such as a managed private endpoint or shared private link to the customer's resource, or the managed-identity Azure channels planned after v1 (ADR option C4). Until then, managed service webhooks must be publicly reachable. | Managed service team |
+| How the managed service delivers notifications to webhooks on a customer's private network | Many clinical integrations accept traffic only over private networks. The service runs outside the customer's virtual network, so a private address it resolves is on the service's own network, not the customer's. `AllowedPrivateNetworks` must stay empty there, or it opens request forgery into the service. Private delivery needs a managed outbound path, such as a managed private endpoint or shared private link to the customer's resource, or the managed-identity Azure channels planned after v1 (ADR option G). Until then, managed service webhooks must be publicly reachable. | Managed service team |
+| How the grant captures roles on the managed service | The grant reads roles from the token's roles claim. The managed service authorizes with Azure RBAC role assignments, which are not in the token. It needs an adapter or another source for roles (ADR decision 14). | Managed service team |
 
 ### 10.2 Risks
 
@@ -585,7 +677,8 @@ The open decisions are listed once, in the ADR's [Decisions requested](../adr-26
 | A subscription stops without the client noticing (because `end` passed, `MaxErrorHours` passed, or the grant was revoked), so notifications are missed | Medium | High | Never expire and never switch `off` after errors by default (ADR decisions 6 and 10). Recover from `error` automatically (ADR decision 11). Heartbeats let clients notice silence. `$status` and metrics report the reason a subscription stopped. Alert on subscriptions in `error` and on subscriptions that move to `off`. |
 | A webhook stays unreachable, so notifications are delayed and the backlog grows | Medium | High | Automatic recovery checks (ADR decision 11). Alerts on `Subscriptions.InError` and `Subscriptions.OldestPendingEventAge`. Administrators switch `off` subscriptions whose endpoint is gone for good. |
 | The endpoint is down when a subscription is created, so changes before the first successful handshake are missed with no gap | Low | Medium | Handshake retries and recovery checks shorten the gap. Document it, and advise a catch-up search after activation. |
-| Webhook credentials in headers or endpoint URLs are visible to readers and in exports | Medium | Medium | ADR decision 7. Document limited-use, revocable values (C1). Consider hiding values (C2) or signed notifications (C4) after v1. |
+| Webhook credentials in headers or endpoint URLs are visible to readers and in exports | Medium | Medium | ADR decision 7. Document limited-use, revocable values (C1). Recommend a relay (6.6). Consider hiding values (C2), signed notifications or a managed-identity token (C4), and the Service Bus channel (G) after v1. |
+| A service identity creates subscriptions for third parties, and they receive more than they should | Medium | High | The grant is coarse for service identities (3.7). Document the trusted-service layout (6.6): filters set by the service, `id-only` payloads, and reads through an API that enforces each party's access. |
 | A topic is changed or deleted while subscriptions use it | Medium | Low | ADR decision 8. Decide whether trigger changes force subscriptions to be requested again. |
 | Feature PRs stall again | Medium | High | ADR option D2, ownership rules (8.3) and Appendix A |
 
@@ -597,7 +690,7 @@ A prototype was built to test the design. It is on [`marrobi/fhir-server` `featu
 - **Imported history:** a version counts as written as history if a later version of the same resource was already written by the same or an earlier transaction. `NotifyHistoricalVersions` applies only to these versions, not to ordinary versions that became history later.
 - **Clock steps:** SQL clock steps of about 0.7 seconds were seen on laptops. This led to `TransactionReadLagSeconds` (design decision 4).
 - **Metrics:** the `FhirServer` meter should report worker progress and lag, event outcomes, send attempts and duration, status changes, late transactions, subscriptions in `error`, waiting events and the age of the oldest waiting event.
-- **Tests:** the prototype has unit, SQL integration and in-process HTTP E2E tests for R4, R4B and R5. No load or latency results are recorded yet.
+- **Tests:** the prototype has unit, SQL integration and in-process HTTP E2E tests for R4, R4B and R5. The E2E tests need a server with subscriptions enabled that can reach a receiver on the test agent, so CI runs them in a separate in-process job against a SQL Server container (`build/jobs/run-subscriptions-inproc-tests.yml`) and skips them against the deployed environments. No load or latency results are recorded yet.
 
 ## Appendix A. Lessons from earlier attempts
 
